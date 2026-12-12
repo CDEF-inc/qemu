@@ -19,6 +19,8 @@
 #include "qemu/osdep.h"
 #include "qemu/qemu-print.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
+#include "hw/core/qdev-properties.h"
 #include "cpu.h"
 #include "migration/vmstate.h"
 #include "exec/cputlb.h"
@@ -51,6 +53,7 @@ static TCGTBCPUState rx_get_tb_cpu_state(CPUState *cs)
 
     flags = FIELD_DP32(flags, PSW, PM, env->psw_pm);
     flags = FIELD_DP32(flags, PSW, U, env->psw_u);
+    flags = FIELD_DP32(flags, TB, WORLD, rx_world(env));
 
     return (TCGTBCPUState){ .pc = env->pc, .flags = flags };
 }
@@ -103,7 +106,10 @@ static void rx_cpu_reset_hold(Object *obj, ResetType type)
     }
     rx_cpu_unpack_psw(env, 0, 1);
     env->regs[0] = env->isp = env->usp = 0;
-    env->fpsw = 0;
+    env->extb = 0xffffff80;
+    env->trctb = env->wintb = 0x80000000;  /* RXv3e */
+    env->fpsw = R_FPSW_DN_MASK;
+    set_float_exception_flags(0, &env->fp_status);
     set_flush_to_zero(1, &env->fp_status);
     set_flush_inputs_to_zero(1, &env->fp_status);
     /*
@@ -113,8 +119,12 @@ static void rx_cpu_reset_hold(Object *obj, ResetType type)
      * then prefer dest over source", which is float_2nan_prop_s_ab.
      */
     set_float_2nan_prop_rule(float_2nan_prop_x87, &env->fp_status);
-    /* Default NaN value: sign bit clear, set frac msb */
-    set_float_default_nan_pattern(0b01000000, &env->fp_status);
+    /*
+     * Default NaN value: 7fffffff (sign bit clear, all fraction bits set),
+     * the result of an invalid operation without NaN operands
+     * ("RX Family RXv3 Instruction Set Architecture" table 1.7).
+     */
+    set_float_default_nan_pattern(0b01111111, &env->fp_status);
     /*
      * TODO: "RX Family RXv1 Instruction Set Architecture" is not 100% clear
      * on whether flush-to-zero should happen before or after rounding, but
@@ -123,6 +133,23 @@ static void rx_cpu_reset_hold(Object *obj, ResetType type)
      * be the correct setting.
      */
     set_float_ftz_detection(float_ftz_before_rounding, &env->fp_status);
+
+    /*
+     * Double-precision FPU (RXv3 manual 1.10): DPSW resets with DDN = 1 and
+     * DECNT with EHM = 1. Denormals are always flushed, as for the FPSW
+     * (see update_dfpu). Table 1.14: an SNaN operand first, then src2
+     * (the first operand of the softfloat calls); an invalid operation
+     * without NaN operands gives 7fffffffffffffff.
+     */
+    env->dpsw = R_DPSW_DDN_MASK;
+    env->decnt = R_DECNT_EHM_MASK;
+    set_float_rounding_mode(float_round_nearest_even, &env->dfp_status);
+    set_float_exception_flags(0, &env->dfp_status);
+    set_flush_to_zero(1, &env->dfp_status);
+    set_flush_inputs_to_zero(1, &env->dfp_status);
+    set_float_2nan_prop_rule(float_2nan_prop_s_ab, &env->dfp_status);
+    set_float_default_nan_pattern(0b01111111, &env->dfp_status);
+    set_float_ftz_detection(float_ftz_before_rounding, &env->dfp_status);
 }
 
 static ObjectClass *rx_cpu_class_by_name(const char *cpu_model)
@@ -145,7 +172,22 @@ static void rx_cpu_realize(DeviceState *dev, Error **errp)
 {
     CPUState *cs = CPU(dev);
     RXCPUClass *rcc = RX_CPU_GET_CLASS(dev);
+    CPURXState *env = cpu_env(cs);
     Error *local_err = NULL;
+
+    if (rx_has_feature(env, RX_FEATURE_DFPU) &&
+        !rx_has_feature(env, RX_FEATURE_V3)) {
+        error_setg(errp, "dfpu needs an RXv3 or later CPU");
+        return;
+    }
+    if (env->nr_banks > RX_MAX_BANKS) {
+        error_setg(errp, "banks must be at most %d", RX_MAX_BANKS);
+        return;
+    }
+    if (env->nr_banks && !rx_has_feature(env, RX_FEATURE_V3)) {
+        error_setg(errp, "register banks need an RXv3 or later CPU");
+        return;
+    }
 
     cpu_exec_realizefn(cs, &local_err);
     if (local_err != NULL) {
@@ -153,6 +195,7 @@ static void rx_cpu_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    rx_cpu_register_gdb_regs(cs);
     qemu_init_vcpu(cs);
     cpu_reset(cs);
 
@@ -202,7 +245,67 @@ static void rx_cpu_init(Object *obj)
 {
     RXCPU *cpu = RX_CPU(obj);
 
+    cpu->env.features = RX_CPU_GET_CLASS(obj)->features;
+    cpu->env.nr_banks = RX_CPU_GET_CLASS(obj)->nr_banks;
     qdev_init_gpio_in(DEVICE(cpu), rx_cpu_set_irq, 2);
+}
+
+/*
+ * The translator reads the features when it translates a block, and they
+ * are not part of the TB flags, so they cannot change once the CPU is
+ * realized (and rx_cpu_realize() checks their combination).
+ */
+static void rx_cpu_set_feature(Object *obj, const char *name,
+                               uint32_t feature, bool value, Error **errp)
+{
+    CPURXState *env = &RX_CPU(obj)->env;
+
+    if (DEVICE(obj)->realized) {
+        qdev_prop_set_after_realize(DEVICE(obj), name, errp);
+        return;
+    }
+    if (value) {
+        env->features |= feature;
+    } else {
+        env->features &= ~feature;
+    }
+}
+
+static bool rx_cpu_get_fpu(Object *obj, Error **errp)
+{
+    return rx_has_feature(&RX_CPU(obj)->env, RX_FEATURE_FPU);
+}
+
+static void rx_cpu_set_fpu(Object *obj, bool value, Error **errp)
+{
+    rx_cpu_set_feature(obj, "fpu", RX_FEATURE_FPU, value, errp);
+}
+
+static bool rx_cpu_get_dfpu(Object *obj, Error **errp)
+{
+    return rx_has_feature(&RX_CPU(obj)->env, RX_FEATURE_DFPU);
+}
+
+static void rx_cpu_set_dfpu(Object *obj, bool value, Error **errp)
+{
+    rx_cpu_set_feature(obj, "dfpu", RX_FEATURE_DFPU, value, errp);
+}
+
+static void rx_cpu_get_banks(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &RX_CPU(obj)->env.nr_banks, errp);
+}
+
+static void rx_cpu_set_banks(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    /* Like the features, read by the translator */
+    if (DEVICE(obj)->realized) {
+        qdev_prop_set_after_realize(DEVICE(obj), name, errp);
+        return;
+    }
+    visit_type_uint32(v, name, &RX_CPU(obj)->env.nr_banks, errp);
 }
 
 #include "hw/core/sysemu-cpu-ops.h"
@@ -256,28 +359,62 @@ static void rx_cpu_class_init(ObjectClass *klass, const void *data)
 
     cc->gdb_core_xml_file = "rx-core.xml";
     cc->tcg_ops = &rx_tcg_ops;
+
+    object_class_property_add_bool(klass, "fpu", rx_cpu_get_fpu,
+                                   rx_cpu_set_fpu);
+    object_class_property_set_description(klass, "fpu",
+        "Single-precision floating-point unit");
+    object_class_property_add_bool(klass, "dfpu", rx_cpu_get_dfpu,
+                                   rx_cpu_set_dfpu);
+    object_class_property_set_description(klass, "dfpu",
+        "Double-precision floating-point unit (RXv3 and later)");
+    object_class_property_add(klass, "banks", "uint32", rx_cpu_get_banks,
+                              rx_cpu_set_banks, NULL, NULL);
+    object_class_property_set_description(klass, "banks",
+        "Number of save register banks for SAVE / RSTR (RXv3 and later)");
 }
 
-static const TypeInfo rx_cpu_info = {
-    .name = TYPE_RX_CPU,
-    .parent = TYPE_CPU,
-    .instance_size = sizeof(RXCPU),
-    .instance_align = __alignof(RXCPU),
-    .instance_init = rx_cpu_init,
-    .abstract = true,
-    .class_size = sizeof(RXCPUClass),
-    .class_init = rx_cpu_class_init,
-};
-
-static const TypeInfo rx62n_rx_cpu_info = {
-    .name = TYPE_RX62N_CPU,
-    .parent = TYPE_RX_CPU,
-};
-
-static void rx_cpu_register_types(void)
+/*
+ * The generic models enable the units that LLVM's -mcpu of the same name
+ * assumes: RXv1 cores may lack the FPU (RX100, RX200), RXv2 and later
+ * have it, and RXv3 parts commonly have the double-precision FPU. Use
+ * fpu=on|off and dfpu=on|off to model a particular part. RXv3 cores get 16
+ * save register banks, as on the RX72N and RX66N (banks=N changes it).
+ */
+static void rx_cpu_class_init_features(ObjectClass *oc, const void *data)
 {
-    type_register_static(&rx_cpu_info);
-    type_register_static(&rx62n_rx_cpu_info);
+    RXCPUClass *rcc = RX_CPU_CLASS(oc);
+
+    rcc->features = (uintptr_t)data;
+    rcc->nr_banks = (rcc->features & RX_FEATURE_V3) ? 16 : 0;
 }
 
-type_init(rx_cpu_register_types)
+#define DEFINE_RX_CPU_TYPE(type, feats)                 \
+    {                                                   \
+        .name = type,                                   \
+        .parent = TYPE_RX_CPU,                          \
+        .class_init = rx_cpu_class_init_features,       \
+        .class_data = (const void *)(uintptr_t)(feats), \
+    }
+
+static const TypeInfo rx_cpu_types[] = {
+    {
+        .name = TYPE_RX_CPU,
+        .parent = TYPE_CPU,
+        .instance_size = sizeof(RXCPU),
+        .instance_align = __alignof(RXCPU),
+        .instance_init = rx_cpu_init,
+        .abstract = true,
+        .class_size = sizeof(RXCPUClass),
+        .class_init = rx_cpu_class_init,
+    },
+    DEFINE_RX_CPU_TYPE(TYPE_RX62N_CPU, RX_FEATURE_FPU),
+    DEFINE_RX_CPU_TYPE(TYPE_RXV1_CPU, 0),
+    DEFINE_RX_CPU_TYPE(TYPE_RXV2_CPU, RX_FEATURE_V2 | RX_FEATURE_FPU),
+    DEFINE_RX_CPU_TYPE(TYPE_RXV3_CPU, RX_FEATURE_V2 | RX_FEATURE_V3 |
+                       RX_FEATURE_FPU | RX_FEATURE_DFPU),
+    DEFINE_RX_CPU_TYPE(TYPE_RXV3E_CPU, RX_FEATURE_V2 | RX_FEATURE_V3 |
+                       RX_FEATURE_V3E | RX_FEATURE_FPU | RX_FEATURE_DFPU),
+};
+
+DEFINE_TYPES(rx_cpu_types)

@@ -37,6 +37,7 @@ typedef struct DisasContext {
     CPURXState *env;
     uint32_t pc;
     uint32_t tb_flags;
+    uint32_t features;
 } DisasContext;
 
 typedef struct DisasCompare {
@@ -49,7 +50,7 @@ const char *rx_crname(uint8_t cr)
 {
     static const char *cr_names[] = {
         "psw", "pc", "usp", "fpsw", "", "", "", "",
-        "bpsw", "bpc", "isp", "fintv", "intb", "", "", ""
+        "bpsw", "bpc", "isp", "fintv", "intb", "extb", "wpri", "wid"
     };
     if (cr >= ARRAY_SIZE(cr_names)) {
         return "illegal";
@@ -67,8 +68,7 @@ static TCGv_i32 cpu_regs[16];
 static TCGv_i32 cpu_psw_o, cpu_psw_s, cpu_psw_z, cpu_psw_c;
 static TCGv_i32 cpu_psw_i, cpu_psw_pm, cpu_psw_u, cpu_psw_ipl;
 static TCGv_i32 cpu_usp, cpu_fpsw, cpu_bpsw, cpu_bpc, cpu_isp;
-static TCGv_i32 cpu_fintv, cpu_intb, cpu_pc;
-static TCGv_i64 cpu_acc;
+static TCGv_i32 cpu_fintv, cpu_intb, cpu_pc, cpu_extb, cpu_li;
 
 #define cpu_sp cpu_regs[0]
 
@@ -132,6 +132,27 @@ static int bdsp_s(DisasContext *ctx, int d)
         d += 8;
     }
     return d;
+}
+
+/* Whether the core has all of the RX_FEATURE_* bits in @features */
+/*
+ * mvfac* #imm: the high bit of the shift is inverted; the reserved field
+ * 01b acts as #2 (measured on the RX72M)
+ */
+static int mvfac_imm(DisasContext *ctx, int x)
+{
+    return x == 1 ? 2 : x ^ 2;
+}
+
+static bool has_feature(DisasContext *ctx, uint32_t features)
+{
+    return (ctx->features & features) == features;
+}
+
+/* The current RXv3e world (RX_WORLD_*) */
+static int ctx_world(DisasContext *ctx)
+{
+    return FIELD_EX32(ctx->tb_flags, TB, WORLD);
 }
 
 /* Include the auto-generated decoder. */
@@ -322,8 +343,42 @@ static void psw_cond(DisasCompare *dc, uint32_t cond)
     }
 }
 
+/*
+ * mvfc / pushc of the RXv3e control registers: IVC (5) and WID (15) in
+ * every world (WID.BWID reads as 0 outside the root world), WPRI (14) in
+ * the root and secure worlds (Table 1.1; 0 where not accessible).
+ */
+static void move_from_cr_v3e(DisasContext *ctx, TCGv_i32 ret, int cr)
+{
+    int world = ctx_world(ctx);
+
+    switch (cr) {
+    case 5:
+        tcg_gen_ld_i32(ret, tcg_env, offsetof(CPURXState, ivc));
+        break;
+    case 14:
+        if (world == RX_WORLD_NONSECURE) {
+            tcg_gen_movi_i32(ret, 0);
+        } else {
+            tcg_gen_ld_i32(ret, tcg_env, offsetof(CPURXState, wpri));
+        }
+        break;
+    default:
+        tcg_gen_ld_i32(ret, tcg_env, offsetof(CPURXState, wid));
+        if (world != RX_WORLD_ROOT) {
+            tcg_gen_andi_i32(ret, ret, ~R_WID_BWID_MASK);
+        }
+        break;
+    }
+}
+
 static void move_from_cr(DisasContext *ctx, TCGv_i32 ret, int cr, uint32_t pc)
 {
+    if (cr == 11 && ctx_world(ctx) != RX_WORLD_ROOT) {
+        /* FINTV is not accessible outside the root world */
+        tcg_gen_movi_i32(ret, 0);
+        return;
+    }
     switch (cr) {
     case 0:     /* PSW */
         gen_helper_pack_psw(ret, tcg_env);
@@ -360,6 +415,20 @@ static void move_from_cr(DisasContext *ctx, TCGv_i32 ret, int cr, uint32_t pc)
     case 12:    /* INTB */
         tcg_gen_mov_i32(ret, cpu_intb);
         break;
+    case 13:    /* EXTB */
+        if (has_feature(ctx, RX_FEATURE_V2)) {
+            tcg_gen_mov_i32(ret, cpu_extb);
+            break;
+        }
+        /* fall through */
+    case 5:     /* IVC */
+    case 14:    /* WPRI */
+    case 15:    /* WID */
+        if (has_feature(ctx, RX_FEATURE_V3E) && cr != 13) {
+            move_from_cr_v3e(ctx, ret, cr);
+            break;
+        }
+        /* fall through */
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "Unimplement control register %d", cr);
         /* Unimplement registers return 0 */
@@ -370,6 +439,20 @@ static void move_from_cr(DisasContext *ctx, TCGv_i32 ret, int cr, uint32_t pc)
 
 static void move_to_cr(DisasContext *ctx, TCGv_i32 val, int cr)
 {
+    int world = ctx_world(ctx);
+
+    /*
+     * RXv3e (Table 1.1): FINTV only in the root world, WPRI in the root and
+     * secure worlds, IVC and WID only in supervisor mode in the root world.
+     */
+    if ((cr == 11 && world != RX_WORLD_ROOT) ||
+        (cr == 14 && world == RX_WORLD_NONSECURE) ||
+        ((cr == 5 || cr == 15) &&
+         (world != RX_WORLD_ROOT || !is_privileged(ctx, 0)))) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "disallow control register write %s", rx_crname(cr));
+        return;
+    }
     if (cr >= 8 && !is_privileged(ctx, 0)) {
         /* Some control registers can only be written in privileged mode. */
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -396,7 +479,12 @@ static void move_to_cr(DisasContext *ctx, TCGv_i32 val, int cr)
         gen_helper_set_fpsw(tcg_env, val);
         break;
     case 8:     /* BPSW */
-        tcg_gen_mov_i32(cpu_bpsw, val);
+        if (ctx_world(ctx) == RX_WORLD_NONSECURE) {
+            /* Bit 28 of BPSW_NS is always 0 (PSW.IPL[4] in that world) */
+            tcg_gen_andi_i32(cpu_bpsw, val, ~(1u << 28));
+        } else {
+            tcg_gen_mov_i32(cpu_bpsw, val);
+        }
         break;
     case 9:     /* BPC */
         tcg_gen_mov_i32(cpu_bpc, val);
@@ -414,6 +502,20 @@ static void move_to_cr(DisasContext *ctx, TCGv_i32 val, int cr)
     case 12:    /* INTB */
         tcg_gen_mov_i32(cpu_intb, val);
         break;
+    case 13:    /* EXTB */
+        if (has_feature(ctx, RX_FEATURE_V2)) {
+            tcg_gen_mov_i32(cpu_extb, val);
+            break;
+        }
+        /* fall through */
+    case 5:     /* IVC */
+    case 14:    /* WPRI */
+    case 15:    /* WID */
+        if (has_feature(ctx, RX_FEATURE_V3E) && cr != 13) {
+            gen_helper_mvtc_v3e(tcg_env, tcg_constant_i32(cr), val);
+            break;
+        }
+        /* fall through */
     default:
         qemu_log_mask(LOG_GUEST_ERROR,
                       "Unimplement control register %d", cr);
@@ -467,6 +569,9 @@ static bool trans_MOV_ir(DisasContext *ctx, arg_MOV_ir *a)
 static bool trans_MOV_im(DisasContext *ctx, arg_MOV_im *a)
 {
     TCGv_i32 imm, mem;
+    if (a->sz == 3) {
+        return false;
+    }
     imm = tcg_constant_i32(a->imm);
     mem = tcg_temp_new_i32();
     tcg_gen_addi_i32(mem, cpu_regs[a->rd], a->dsp << a->sz);
@@ -533,6 +638,9 @@ static bool trans_MOV_mm(DisasContext *ctx, arg_MOV_mm *a)
 static bool trans_MOV_rp(DisasContext *ctx, arg_MOV_rp *a)
 {
     TCGv_i32 val;
+    if (a->sz == 3) {
+        return false;
+    }
     val = tcg_temp_new_i32();
     tcg_gen_mov_i32(val, cpu_regs[a->rs]);
     if (a->ad == 1) {
@@ -550,6 +658,9 @@ static bool trans_MOV_rp(DisasContext *ctx, arg_MOV_rp *a)
 static bool trans_MOV_pr(DisasContext *ctx, arg_MOV_pr *a)
 {
     TCGv_i32 val;
+    if (a->sz == 3) {
+        return false;
+    }
     val = tcg_temp_new_i32();
     if (a->ad == 1) {
         tcg_gen_subi_i32(cpu_regs[a->rd], cpu_regs[a->rd], 1 << a->sz);
@@ -755,6 +866,60 @@ static bool trans_STNZ(DisasContext *ctx, arg_STNZ *a)
     return true;
 }
 
+/* stz rs,rd */
+static bool trans_STZ_rr(DisasContext *ctx, arg_STZ_rr *a)
+{
+    if (!has_feature(ctx, RX_FEATURE_V2)) {
+        return false;
+    }
+    tcg_gen_movcond_i32(TCG_COND_EQ, cpu_regs[a->rd], cpu_psw_z,
+                        tcg_constant_i32(0), cpu_regs[a->rs], cpu_regs[a->rd]);
+    return true;
+}
+
+/* stnz rs,rd */
+static bool trans_STNZ_rr(DisasContext *ctx, arg_STNZ_rr *a)
+{
+    if (!has_feature(ctx, RX_FEATURE_V2)) {
+        return false;
+    }
+    tcg_gen_movcond_i32(TCG_COND_NE, cpu_regs[a->rd], cpu_psw_z,
+                        tcg_constant_i32(0), cpu_regs[a->rs], cpu_regs[a->rd]);
+    return true;
+}
+
+/* movli [rs],rd */
+static bool trans_MOVLI(DisasContext *ctx, arg_MOVLI *a)
+{
+    if (!has_feature(ctx, RX_FEATURE_V2)) {
+        return false;
+    }
+    rx_gen_ld(ctx, MO_32, cpu_regs[a->rd], cpu_regs[a->rs]);
+    tcg_gen_movi_i32(cpu_li, 1);
+    return true;
+}
+
+/* movco rs,[rd] */
+static bool trans_MOVCO(DisasContext *ctx, arg_MOVCO *a)
+{
+    TCGLabel *fail, *done;
+
+    if (!has_feature(ctx, RX_FEATURE_V2)) {
+        return false;
+    }
+    fail = gen_new_label();
+    done = gen_new_label();
+    tcg_gen_brcondi_i32(TCG_COND_EQ, cpu_li, 0, fail);
+    rx_gen_st(ctx, MO_32, cpu_regs[a->rs], cpu_regs[a->rd]);
+    tcg_gen_movi_i32(cpu_regs[a->rs], 0);
+    tcg_gen_br(done);
+    gen_set_label(fail);
+    tcg_gen_movi_i32(cpu_regs[a->rs], 1);
+    gen_set_label(done);
+    tcg_gen_movi_i32(cpu_li, 0);
+    return true;
+}
+
 /* sccnd.<bwl> rd */
 /* sccnd.<bwl> dsp:[rd] */
 static bool trans_SCCnd(DisasContext *ctx, arg_SCCnd *a)
@@ -913,6 +1078,484 @@ static bool trans_XOR_ir(DisasContext *ctx, arg_XOR_ir *a)
 static bool trans_XOR_mr(DisasContext *ctx, arg_XOR_mr *a)
 {
     rx_gen_op_mr(rx_xor, ctx, a->rd, a->rs, a->ld, a->mi);
+    return true;
+}
+
+/* xor rs,rs2,rd */
+static bool trans_XOR_rrr(DisasContext *ctx, arg_XOR_rrr *a)
+{
+    if (!has_feature(ctx, RX_FEATURE_V3)) {
+        return false;
+    }
+    rx_gen_op_rrr(rx_xor, a->rd, a->rs, a->rs2);
+    return true;
+}
+
+/*
+ * bfmov / bfmovz #slsb, #dlsb, #width, rs, rd: width bits at slsb of rs
+ * to dlsb of rd. The operands are encoded in #imm16 as
+ * ((dlsb + width) & 31) << 10 | dlsb << 5 | ((dlsb - slsb) & 31); width
+ * is 1 to 31 (0 here moves nothing).
+ */
+static void rx_bfmov(DisasContext *ctx, int rs, int rd, bool zero)
+{
+    uint32_t imm = li(ctx, 2) & 0xffff;
+    int dlsb = extract32(imm, 5, 5);
+    int slsb = (dlsb - extract32(imm, 0, 5)) & 31;
+    int width = (extract32(imm, 10, 5) - dlsb) & 31;
+    uint32_t mask = (uint32_t)(MAKE_64BIT_MASK(0, width) << dlsb);
+    TCGv_i32 val = tcg_temp_new_i32();
+
+    tcg_gen_shri_i32(val, cpu_regs[rs], slsb);
+    tcg_gen_shli_i32(val, val, dlsb);
+    tcg_gen_andi_i32(val, val, mask);
+    if (zero) {
+        tcg_gen_mov_i32(cpu_regs[rd], val);
+    } else {
+        tcg_gen_andi_i32(cpu_regs[rd], cpu_regs[rd], ~mask);
+        tcg_gen_or_i32(cpu_regs[rd], cpu_regs[rd], val);
+    }
+}
+
+static bool trans_BFMOV(DisasContext *ctx, arg_BFMOV *a)
+{
+    if (!has_feature(ctx, RX_FEATURE_V3)) {
+        return false;
+    }
+    rx_bfmov(ctx, a->rs, a->rd, false);
+    return true;
+}
+
+static bool trans_BFMOVZ(DisasContext *ctx, arg_BFMOVZ *a)
+{
+    if (!has_feature(ctx, RX_FEATURE_V3)) {
+        return false;
+    }
+    rx_bfmov(ctx, a->rs, a->rd, true);
+    return true;
+}
+
+/*
+ * Double-precision FPU (RXv3, the dfpu property). DR0-DR15 and the control
+ * registers live in env; the operations are helpers (op_helper.c).
+ */
+static bool dfpu(DisasContext *ctx)
+{
+    return has_feature(ctx, RX_FEATURE_DFPU);
+}
+
+static int dr_offset(int n)
+{
+    return offsetof(CPURXState, dr) + n * sizeof(uint64_t);
+}
+
+static int dcr_offset(int n)
+{
+    static const int offset[] = {
+        offsetof(CPURXState, dpsw), offsetof(CPURXState, dcmr),
+        offsetof(CPURXState, decnt), offsetof(CPURXState, depc),
+    };
+    return offset[n];
+}
+
+#define DFPU_OP2(name, op)                                              \
+    static bool trans_##name(DisasContext *ctx, arg_##name * a)         \
+    {                                                                   \
+        if (!dfpu(ctx)) {                                               \
+            return false;                                               \
+        }                                                               \
+        gen_helper_##op(tcg_env, tcg_constant_i32(a->rd),               \
+                        tcg_constant_i32(a->rs), tcg_constant_i32(a->rs2), \
+                        tcg_constant_i32(ctx->pc));                     \
+        return true;                                                    \
+    }
+
+DFPU_OP2(DADD, dadd)
+DFPU_OP2(DSUB, dsub)
+DFPU_OP2(DMUL, dmul)
+DFPU_OP2(DDIV, ddiv)
+
+static bool trans_DCMP(DisasContext *ctx, arg_DCMP * a)
+{
+    if (!dfpu(ctx)) {
+        return false;
+    }
+    gen_helper_dcmp(tcg_env, tcg_constant_i32(a->cm), tcg_constant_i32(a->rs),
+                    tcg_constant_i32(a->rs2), tcg_constant_i32(ctx->pc));
+    return true;
+}
+
+#define DFPU_OP1(name, op)                                              \
+    static bool trans_##name(DisasContext *ctx, arg_##name * a)         \
+    {                                                                   \
+        if (!dfpu(ctx)) {                                               \
+            return false;                                               \
+        }                                                               \
+        gen_helper_##op(tcg_env, tcg_constant_i32(a->rd),               \
+                        tcg_constant_i32(a->rs), tcg_constant_i32(ctx->pc)); \
+        return true;                                                    \
+    }
+
+DFPU_OP1(DSQRT, dsqrt)
+DFPU_OP1(DTOI, dtoi)
+DFPU_OP1(DTOU, dtou)
+DFPU_OP1(DTOF, dtof)
+DFPU_OP1(DROUND, dround)
+
+/* ftod / itod / utod rs, drd */
+#define DFPU_FROM_GPR(name, op)                                         \
+    static bool trans_##name(DisasContext *ctx, arg_##name * a)         \
+    {                                                                   \
+        if (!dfpu(ctx)) {                                               \
+            return false;                                               \
+        }                                                               \
+        gen_helper_##op(tcg_env, tcg_constant_i32(a->rd), cpu_regs[a->rs], \
+                        tcg_constant_i32(ctx->pc));                     \
+        return true;                                                    \
+    }
+
+DFPU_FROM_GPR(FTOD, ftod)
+DFPU_FROM_GPR(ITOD, itod)
+DFPU_FROM_GPR(UTOD, utod)
+
+/* dmov.d drs, drd; dabs / dneg drs, drd (no flags) */
+static void gen_dfpu_sign(int rd, int rs, int op)
+{
+    TCGv_i64 val = tcg_temp_new_i64();
+
+    tcg_gen_ld_i64(val, tcg_env, dr_offset(rs));
+    if (op == 1) {
+        tcg_gen_andi_i64(val, val, INT64_MAX);
+    } else if (op == 2) {
+        tcg_gen_xori_i64(val, val, INT64_MIN);
+    }
+    tcg_gen_st_i64(val, tcg_env, dr_offset(rd));
+}
+
+static bool trans_DMOV_dd(DisasContext *ctx, arg_DMOV_dd *a)
+{
+    if (!dfpu(ctx)) {
+        return false;
+    }
+    gen_dfpu_sign(a->rd, a->rs, 0);
+    return true;
+}
+
+static bool trans_DABS(DisasContext *ctx, arg_DABS *a)
+{
+    if (!dfpu(ctx)) {
+        return false;
+    }
+    gen_dfpu_sign(a->rd, a->rs, 1);
+    return true;
+}
+
+static bool trans_DNEG(DisasContext *ctx, arg_DNEG *a)
+{
+    if (!dfpu(ctx)) {
+        return false;
+    }
+    gen_dfpu_sign(a->rd, a->rs, 2);
+    return true;
+}
+
+/*
+ * Write a 32-bit value to the upper (hi) or lower half of drd; dmov.d to
+ * the upper half (zero) clears the lower half.
+ */
+static void gen_dmov_to_dr(int rd, TCGv_i32 val, bool hi, bool zero)
+{
+    TCGv_i64 dr = tcg_temp_new_i64();
+    TCGv_i64 v = tcg_temp_new_i64();
+
+    tcg_gen_extu_i32_i64(v, val);
+    if (zero) {
+        tcg_gen_shli_i64(dr, v, 32);
+    } else {
+        tcg_gen_ld_i64(dr, tcg_env, dr_offset(rd));
+        tcg_gen_deposit_i64(dr, dr, v, hi ? 32 : 0, 32);
+    }
+    tcg_gen_st_i64(dr, tcg_env, dr_offset(rd));
+}
+
+/* dmov.d / dmov.l rs, drhd */
+static bool trans_DMOV_rdh(DisasContext *ctx, arg_DMOV_rdh * a)
+{
+    if (!dfpu(ctx)) {
+        return false;
+    }
+    gen_dmov_to_dr(a->rd, cpu_regs[a->rs], true, a->d);
+    return true;
+}
+
+/* dmov.l rs, drld */
+static bool trans_DMOV_rdl(DisasContext *ctx, arg_DMOV_rdl *a)
+{
+    if (!dfpu(ctx)) {
+        return false;
+    }
+    gen_dmov_to_dr(a->rd, cpu_regs[a->rs], false, false);
+    return true;
+}
+
+/* dmov.d / dmov.l #imm, drhd; dmov.l #imm, drld */
+static bool trans_DMOV_ir(DisasContext *ctx, arg_DMOV_ir *a)
+{
+    if (!dfpu(ctx) || (a->sub != 0 && a->sub != 2 && a->sub != 3)) {
+        return false;
+    }
+    gen_dmov_to_dr(a->rd, tcg_constant_i32(li(ctx, 0)), a->sub != 0,
+                   a->sub == 3);
+    return true;
+}
+
+/* dmov.l drhs / drls, rd */
+static void gen_dmov_from_dr(int rd, int rs, bool hi)
+{
+    TCGv_i64 dr = tcg_temp_new_i64();
+
+    tcg_gen_ld_i64(dr, tcg_env, dr_offset(rs));
+    if (hi) {
+        tcg_gen_extrh_i64_i32(cpu_regs[rd], dr);
+    } else {
+        tcg_gen_extrl_i64_i32(cpu_regs[rd], dr);
+    }
+}
+
+static bool trans_DMOV_dhr(DisasContext *ctx, arg_DMOV_dhr *a)
+{
+    if (!dfpu(ctx)) {
+        return false;
+    }
+    gen_dmov_from_dr(a->rd, a->rs, true);
+    return true;
+}
+
+static bool trans_DMOV_dlr(DisasContext *ctx, arg_DMOV_dlr *a)
+{
+    if (!dfpu(ctx)) {
+        return false;
+    }
+    gen_dmov_from_dr(a->rd, a->rs, false);
+    return true;
+}
+
+/*
+ * dmov.d drs, dsp[rd] / dmov.d dsp[rs], drd: dsp comes before the byte
+ * with the DR number in its upper half. dsp is scaled by 4, not 8 as the
+ * RXv3 manual's note says (measured on the RX72M; Renesas CC-RX encodes
+ * 8[R7] as dsp 2).
+ */
+static int dmov_mem_dr(DisasContext *ctx)
+{
+    int b = translator_ldub(ctx->env, &ctx->base, ctx->base.pc_next++);
+
+    return (b & 0xf) ? -1 : b >> 4;
+}
+
+static bool trans_DMOV_dm(DisasContext *ctx, arg_DMOV_dm *a)
+{
+    TCGv_i32 mem, addr;
+    TCGv_i64 val;
+    int dr;
+
+    if (!dfpu(ctx) || a->ld == 3) {
+        return false;
+    }
+    mem = tcg_temp_new_i32();
+    addr = rx_index_addr(ctx, mem, a->ld, MO_32, a->rd);
+    dr = dmov_mem_dr(ctx);
+    if (dr < 0) {
+        return false;
+    }
+    val = tcg_temp_new_i64();
+    tcg_gen_ld_i64(val, tcg_env, dr_offset(dr));
+    tcg_gen_qemu_st_i64(val, addr, 0, MO_64 | mo_endian(ctx));
+    return true;
+}
+
+static bool trans_DMOV_md(DisasContext *ctx, arg_DMOV_md *a)
+{
+    TCGv_i32 mem, addr;
+    TCGv_i64 val;
+    int dr;
+
+    if (!dfpu(ctx) || a->ld == 3) {
+        return false;
+    }
+    mem = tcg_temp_new_i32();
+    addr = rx_index_addr(ctx, mem, a->ld, MO_32, a->rs);
+    dr = dmov_mem_dr(ctx);
+    if (dr < 0) {
+        return false;
+    }
+    val = tcg_temp_new_i64();
+    tcg_gen_qemu_ld_i64(val, addr, 0, MO_64 | mo_endian(ctx));
+    tcg_gen_st_i64(val, tcg_env, dr_offset(dr));
+    return true;
+}
+
+/* mvtdc rs, dcrd / mvfdc dcrs, rd */
+static bool trans_MVTDC(DisasContext *ctx, arg_MVTDC *a)
+{
+    if (!dfpu(ctx) || a->cr > 3) {
+        return false;
+    }
+    gen_helper_mvtdc(tcg_env, tcg_constant_i32(a->cr), cpu_regs[a->rs]);
+    return true;
+}
+
+static bool trans_MVFDC(DisasContext *ctx, arg_MVFDC *a)
+{
+    if (!dfpu(ctx) || a->cr > 3) {
+        return false;
+    }
+    tcg_gen_ld_i32(cpu_regs[a->rd], tcg_env, dcr_offset(a->cr));
+    return true;
+}
+
+/* mvfdr: Z = DCMR.RES */
+static bool trans_MVFDR(DisasContext *ctx, arg_MVFDR *a)
+{
+    if (!dfpu(ctx)) {
+        return false;
+    }
+    tcg_gen_ld_i32(cpu_psw_z, tcg_env, offsetof(CPURXState, dcmr));
+    tcg_gen_andi_i32(cpu_psw_z, cpu_psw_z, 1);
+    tcg_gen_xori_i32(cpu_psw_z, cpu_psw_z, 1);
+    return true;
+}
+
+/*
+ * dpushm / dpopm .d drs-drs2 (8 bytes each) and .l dcrs-dcrs2 (4 bytes
+ * each); n is the number of registers less one. dpushm pushes from the
+ * last register, so the first one ends up at the lowest address.
+ */
+static bool dpushm_ok(DisasContext *ctx, int rs, int n, int last)
+{
+    return dfpu(ctx) && rs + n <= last;
+}
+
+static bool trans_DPUSHM_d(DisasContext *ctx, arg_DPUSHM_d *a)
+{
+    TCGv_i64 val;
+    int r;
+
+    if (!dpushm_ok(ctx, a->rs, a->n, 15)) {
+        return false;
+    }
+    val = tcg_temp_new_i64();
+    for (r = a->rs + a->n; r >= a->rs; r--) {
+        tcg_gen_ld_i64(val, tcg_env, dr_offset(r));
+        tcg_gen_subi_i32(cpu_sp, cpu_sp, 8);
+        tcg_gen_qemu_st_i64(val, cpu_sp, 0, MO_64 | mo_endian(ctx));
+    }
+    return true;
+}
+
+static bool trans_DPOPM_d(DisasContext *ctx, arg_DPOPM_d *a)
+{
+    TCGv_i64 val;
+    int r;
+
+    if (!dpushm_ok(ctx, a->rs, a->n, 15)) {
+        return false;
+    }
+    val = tcg_temp_new_i64();
+    for (r = a->rs; r <= a->rs + a->n; r++) {
+        tcg_gen_qemu_ld_i64(val, cpu_sp, 0, MO_64 | mo_endian(ctx));
+        tcg_gen_addi_i32(cpu_sp, cpu_sp, 8);
+        tcg_gen_st_i64(val, tcg_env, dr_offset(r));
+    }
+    return true;
+}
+
+static bool trans_DPUSHM_l(DisasContext *ctx, arg_DPUSHM_l *a)
+{
+    TCGv_i32 val;
+    int r;
+
+    if (!dpushm_ok(ctx, a->rs, a->n, 3)) {
+        return false;
+    }
+    val = tcg_temp_new_i32();
+    for (r = a->rs + a->n; r >= a->rs; r--) {
+        tcg_gen_ld_i32(val, tcg_env, dcr_offset(r));
+        push(ctx, val);
+    }
+    return true;
+}
+
+static bool trans_DPOPM_l(DisasContext *ctx, arg_DPOPM_l *a)
+{
+    TCGv_i32 val;
+    int r;
+
+    if (!dpushm_ok(ctx, a->rs, a->n, 3)) {
+        return false;
+    }
+    val = tcg_temp_new_i32();
+    for (r = a->rs; r <= a->rs + a->n; r++) {
+        pop(ctx, val);
+        gen_helper_set_dcr(tcg_env, tcg_constant_i32(r), val);
+    }
+    return true;
+}
+
+/*
+ * save / rstr: the register bank save function, optional on RXv3 cores
+ * (the CPU property banks; 0 makes the instructions undefined).
+ */
+static bool rx_reg_banks(DisasContext *ctx)
+{
+    return has_feature(ctx, RX_FEATURE_V3) && ctx->env->nr_banks;
+}
+
+/* save #uimm8 */
+static bool trans_SAVE_i(DisasContext *ctx, arg_SAVE_i *a)
+{
+    if (!rx_reg_banks(ctx)) {
+        return false;
+    }
+    if (is_privileged(ctx, 1)) {
+        gen_helper_save(tcg_env, tcg_constant_i32(a->imm));
+    }
+    return true;
+}
+
+/* save rs */
+static bool trans_SAVE_r(DisasContext *ctx, arg_SAVE_r *a)
+{
+    if (!rx_reg_banks(ctx)) {
+        return false;
+    }
+    if (is_privileged(ctx, 1)) {
+        gen_helper_save(tcg_env, cpu_regs[a->rs]);
+    }
+    return true;
+}
+
+/* rstr #uimm8 */
+static bool trans_RSTR_i(DisasContext *ctx, arg_RSTR_i *a)
+{
+    if (!rx_reg_banks(ctx)) {
+        return false;
+    }
+    if (is_privileged(ctx, 1)) {
+        gen_helper_rstr(tcg_env, tcg_constant_i32(a->imm));
+    }
+    return true;
+}
+
+/* rstr rs */
+static bool trans_RSTR_r(DisasContext *ctx, arg_RSTR_r *a)
+{
+    if (!rx_reg_banks(ctx)) {
+        return false;
+    }
+    if (is_privileged(ctx, 1)) {
+        gen_helper_rstr(tcg_env, cpu_regs[a->rs]);
+    }
     return true;
 }
 
@@ -1706,110 +2349,130 @@ static bool trans_RMPA(DisasContext *ctx, arg_RMPA *a)
     return true;
 }
 
-static void rx_mul64hi(TCGv_i64 ret, int rs, int rs2)
+/*
+ * DSP instructions. RXv1 has the A0 forms of mulhi / mullo / machi /
+ * maclo, mvtachi / mvtaclo, mvfachi / mvfacmi #0 and racw; RXv2 adds A1,
+ * the shift of mvfac* and the other instructions.
+ */
+static bool dsp_allowed(DisasContext *ctx, bool v2_only, int acc)
 {
-    TCGv_i64 tmp0, tmp1;
-    tmp0 = tcg_temp_new_i64();
-    tmp1 = tcg_temp_new_i64();
-    tcg_gen_ext_i32_i64(tmp0, cpu_regs[rs]);
-    tcg_gen_sari_i64(tmp0, tmp0, 16);
-    tcg_gen_ext_i32_i64(tmp1, cpu_regs[rs2]);
-    tcg_gen_sari_i64(tmp1, tmp1, 16);
-    tcg_gen_mul_i64(ret, tmp0, tmp1);
+    return has_feature(ctx, RX_FEATURE_V2) || (!v2_only && acc == 0);
+}
+
+enum {
+    DSP_HI,     /* upper 16 bits of both */
+    DSP_LO,     /* lower 16 bits of both */
+    DSP_LH,     /* lower 16 bits of rs, upper 16 bits of rs2 */
+    DSP_E,      /* all 32 bits */
+};
+
+/* The product that mul* / mac* / msb* / em*a apply to the accumulator */
+static TCGv_i64 dsp_product(int sel, int rs, int rs2)
+{
+    TCGv_i32 t0 = tcg_temp_new_i32();
+    TCGv_i32 t1 = tcg_temp_new_i32();
+    TCGv_i64 ret = tcg_temp_new_i64();
+
+    switch (sel) {
+    case DSP_HI:
+        tcg_gen_sari_i32(t0, cpu_regs[rs], 16);
+        tcg_gen_sari_i32(t1, cpu_regs[rs2], 16);
+        break;
+    case DSP_LO:
+        tcg_gen_ext16s_i32(t0, cpu_regs[rs]);
+        tcg_gen_ext16s_i32(t1, cpu_regs[rs2]);
+        break;
+    case DSP_LH:
+        tcg_gen_ext16s_i32(t0, cpu_regs[rs]);
+        tcg_gen_sari_i32(t1, cpu_regs[rs2], 16);
+        break;
+    default:
+        /* 32 x 32 bits, not shifted */
+        tcg_gen_muls2_i32(t0, t1, cpu_regs[rs], cpu_regs[rs2]);
+        tcg_gen_concat_i32_i64(ret, t0, t1);
+        return ret;
+    }
+    /* 16 x 16 bits, placed at bit 16 */
+    tcg_gen_mul_i32(t0, t0, t1);
+    tcg_gen_ext_i32_i64(ret, t0);
     tcg_gen_shli_i64(ret, ret, 16);
+    return ret;
 }
 
-static void rx_mul64lo(TCGv_i64 ret, int rs, int rs2)
-{
-    TCGv_i64 tmp0, tmp1;
-    tmp0 = tcg_temp_new_i64();
-    tmp1 = tcg_temp_new_i64();
-    tcg_gen_ext_i32_i64(tmp0, cpu_regs[rs]);
-    tcg_gen_ext16s_i64(tmp0, tmp0);
-    tcg_gen_ext_i32_i64(tmp1, cpu_regs[rs2]);
-    tcg_gen_ext16s_i64(tmp1, tmp1);
-    tcg_gen_mul_i64(ret, tmp0, tmp1);
-    tcg_gen_shli_i64(ret, ret, 16);
-}
+#define DSP_MUL(name, sel, op, v2_only)                                 \
+    static bool trans_##name(DisasContext *ctx, arg_##name * a)         \
+    {                                                                   \
+        if (!dsp_allowed(ctx, v2_only, a->a)) {                         \
+            return false;                                               \
+        }                                                               \
+        gen_helper_acc_##op(tcg_env, tcg_constant_i32(a->a),            \
+                            dsp_product(sel, a->rs, a->rs2));           \
+        return true;                                                    \
+    }
 
-/* mulhi rs,rs2 */
-static bool trans_MULHI(DisasContext *ctx, arg_MULHI *a)
-{
-    rx_mul64hi(cpu_acc, a->rs, a->rs2);
-    return true;
-}
+DSP_MUL(MULHI, DSP_HI, set, false)
+DSP_MUL(MULLO, DSP_LO, set, false)
+DSP_MUL(MULLH, DSP_LH, set, true)
+DSP_MUL(EMULA, DSP_E, set, true)
+DSP_MUL(MACHI, DSP_HI, add, false)
+DSP_MUL(MACLO, DSP_LO, add, false)
+DSP_MUL(MACLH, DSP_LH, add, true)
+DSP_MUL(EMACA, DSP_E, add, true)
+DSP_MUL(MSBHI, DSP_HI, sub, true)
+DSP_MUL(MSBLO, DSP_LO, sub, true)
+DSP_MUL(MSBLH, DSP_LH, sub, true)
+DSP_MUL(EMSBA, DSP_E, sub, true)
 
-/* mullo rs,rs2 */
-static bool trans_MULLO(DisasContext *ctx, arg_MULLO *a)
-{
-    rx_mul64lo(cpu_acc, a->rs, a->rs2);
-    return true;
-}
+/* mvfac* #imm, a, rd: bits pos+31..pos of a << imm (imm is 0 to 2) */
+#define DSP_MVFAC(name, pos, v2_only)                                   \
+    static bool trans_##name(DisasContext *ctx, arg_##name * a)         \
+    {                                                                   \
+        if (!dsp_allowed(ctx, v2_only || a->imm != 0, a->a)) {         \
+            return false;                                               \
+        }                                                               \
+        gen_helper_mvfac(cpu_regs[a->rd], tcg_env,                      \
+                         tcg_constant_i32(a->a), tcg_constant_i32(a->imm), \
+                         tcg_constant_i32(pos));                        \
+        return true;                                                    \
+    }
 
-/* machi rs,rs2 */
-static bool trans_MACHI(DisasContext *ctx, arg_MACHI *a)
-{
-    TCGv_i64 tmp;
-    tmp = tcg_temp_new_i64();
-    rx_mul64hi(tmp, a->rs, a->rs2);
-    tcg_gen_add_i64(cpu_acc, cpu_acc, tmp);
-    return true;
-}
+DSP_MVFAC(MVFACHI, 32, false)
+DSP_MVFAC(MVFACMI, 16, false)
+DSP_MVFAC(MVFACLO, 0, true)
+DSP_MVFAC(MVFACGU, 64, true)
 
-/* maclo rs,rs2 */
-static bool trans_MACLO(DisasContext *ctx, arg_MACLO *a)
-{
-    TCGv_i64 tmp;
-    tmp = tcg_temp_new_i64();
-    rx_mul64lo(tmp, a->rs, a->rs2);
-    tcg_gen_add_i64(cpu_acc, cpu_acc, tmp);
-    return true;
-}
+/* mvtac* rs, a: bits pos+31..pos of a */
+#define DSP_MVTAC(name, pos, v2_only)                                   \
+    static bool trans_##name(DisasContext *ctx, arg_##name * a)         \
+    {                                                                   \
+        if (!dsp_allowed(ctx, v2_only, a->a)) {                         \
+            return false;                                               \
+        }                                                               \
+        gen_helper_mvtac(tcg_env, tcg_constant_i32(a->a),               \
+                         tcg_constant_i32(pos), cpu_regs[a->rs]);       \
+        return true;                                                    \
+    }
 
-/* mvfachi rd */
-static bool trans_MVFACHI(DisasContext *ctx, arg_MVFACHI *a)
-{
-    tcg_gen_extrh_i64_i32(cpu_regs[a->rd], cpu_acc);
-    return true;
-}
+DSP_MVTAC(MVTACHI, 32, false)
+DSP_MVTAC(MVTACLO, 0, false)
+DSP_MVTAC(MVTACGU, 64, true)
 
-/* mvfacmi rd */
-static bool trans_MVFACMI(DisasContext *ctx, arg_MVFACMI *a)
-{
-    TCGv_i64 rd64;
-    rd64 = tcg_temp_new_i64();
-    tcg_gen_extract_i64(rd64, cpu_acc, 16, 32);
-    tcg_gen_extrl_i64_i32(cpu_regs[a->rd], rd64);
-    return true;
-}
+/* racw / racl / rdacw / rdacl #imm, a (imm is 1 or 2) */
+#define DSP_RAC(name, mode, v2_only)                                    \
+    static bool trans_##name(DisasContext *ctx, arg_##name * a)         \
+    {                                                                   \
+        if (!dsp_allowed(ctx, v2_only, a->a)) {                         \
+            return false;                                               \
+        }                                                               \
+        gen_helper_rac(tcg_env, tcg_constant_i32(a->a),                 \
+                       tcg_constant_i32(a->imm + 1), tcg_constant_i32(mode)); \
+        return true;                                                    \
+    }
 
-/* mvtachi rs */
-static bool trans_MVTACHI(DisasContext *ctx, arg_MVTACHI *a)
-{
-    TCGv_i64 rs64;
-    rs64 = tcg_temp_new_i64();
-    tcg_gen_extu_i32_i64(rs64, cpu_regs[a->rs]);
-    tcg_gen_deposit_i64(cpu_acc, cpu_acc, rs64, 32, 32);
-    return true;
-}
-
-/* mvtaclo rs */
-static bool trans_MVTACLO(DisasContext *ctx, arg_MVTACLO *a)
-{
-    TCGv_i64 rs64;
-    rs64 = tcg_temp_new_i64();
-    tcg_gen_extu_i32_i64(rs64, cpu_regs[a->rs]);
-    tcg_gen_deposit_i64(cpu_acc, cpu_acc, rs64, 0, 32);
-    return true;
-}
-
-/* racw #imm */
-static bool trans_RACW(DisasContext *ctx, arg_RACW *a)
-{
-    TCGv_i32 imm = tcg_constant_i32(a->imm + 1);
-    gen_helper_racw(tcg_env, imm);
-    return true;
-}
+DSP_RAC(RACW, RX_RAC_ROUND, false)
+DSP_RAC(RACL, RX_RAC_ROUND | RX_RAC_LONG, true)
+DSP_RAC(RDACW, 0, true)
+DSP_RAC(RDACL, RX_RAC_LONG, true)
 
 /* sat rd */
 static bool trans_SAT(DisasContext *ctx, arg_SAT *a)
@@ -1838,7 +2501,11 @@ static bool trans_SATR(DisasContext *ctx, arg_SATR *a)
     static bool cat3(trans_, name, _ir)(DisasContext *ctx,              \
                                         cat3(arg_, name, _ir) * a)      \
     {                                                                   \
-        TCGv_i32 imm = tcg_constant_i32(li(ctx, 0));                    \
+        TCGv_i32 imm;                                                   \
+        if (!has_feature(ctx, RX_FEATURE_FPU)) {                        \
+            return false;                                               \
+        }                                                               \
+        imm = tcg_constant_i32(li(ctx, 0));                             \
         gen_helper_##op(cpu_regs[a->rd], tcg_env,                       \
                         cpu_regs[a->rd], imm);                          \
         return true;                                                    \
@@ -1847,6 +2514,9 @@ static bool trans_SATR(DisasContext *ctx, arg_SATR *a)
                                         cat3(arg_, name, _mr) * a)      \
     {                                                                   \
         TCGv_i32 val, mem;                                              \
+        if (!has_feature(ctx, RX_FEATURE_FPU)) {                        \
+            return false;                                               \
+        }                                                               \
         mem = tcg_temp_new_i32();                                       \
         val = rx_load_source(ctx, mem, a->ld, MO_32, a->rs);            \
         gen_helper_##op(cpu_regs[a->rd], tcg_env,                       \
@@ -1854,10 +2524,13 @@ static bool trans_SATR(DisasContext *ctx, arg_SATR *a)
         return true;                                                    \
     }
 
-#define FCONVOP(name, op)                                       \
+#define FCONVOP(name, op, feat)                                 \
     static bool trans_##name(DisasContext *ctx, arg_##name * a) \
     {                                                           \
         TCGv_i32 val, mem;                                      \
+        if (!has_feature(ctx, feat)) {                          \
+            return false;                                       \
+        }                                                       \
         mem = tcg_temp_new_i32();                               \
         val = rx_load_source(ctx, mem, a->ld, MO_32, a->rs);    \
         gen_helper_##op(cpu_regs[a->rd], tcg_env, val);         \
@@ -1869,10 +2542,31 @@ FOP(FSUB, fsub)
 FOP(FMUL, fmul)
 FOP(FDIV, fdiv)
 
+/* fadd/fsub/fmul rs, rs2, rd: rd = rs2 op rs (RXv2) */
+#define FOP3(name, op)                                                  \
+    static bool cat3(trans_, name, _rrr)(DisasContext *ctx,             \
+                                         cat3(arg_, name, _rrr) * a)    \
+    {                                                                   \
+        if (!has_feature(ctx, RX_FEATURE_V2 | RX_FEATURE_FPU)) {        \
+            return false;                                               \
+        }                                                               \
+        gen_helper_##op(cpu_regs[a->rd], tcg_env,                       \
+                        cpu_regs[a->rs2], cpu_regs[a->rs]);             \
+        return true;                                                    \
+    }
+
+FOP3(FADD, fadd)
+FOP3(FSUB, fsub)
+FOP3(FMUL, fmul)
+
 /* fcmp #imm, rd */
 static bool trans_FCMP_ir(DisasContext *ctx, arg_FCMP_ir * a)
 {
-    TCGv_i32 imm = tcg_constant_i32(li(ctx, 0));
+    TCGv_i32 imm;
+    if (!has_feature(ctx, RX_FEATURE_FPU)) {
+        return false;
+    }
+    imm = tcg_constant_i32(li(ctx, 0));
     gen_helper_fcmp(tcg_env, cpu_regs[a->rd], imm);
     return true;
 }
@@ -1882,23 +2576,45 @@ static bool trans_FCMP_ir(DisasContext *ctx, arg_FCMP_ir * a)
 static bool trans_FCMP_mr(DisasContext *ctx, arg_FCMP_mr *a)
 {
     TCGv_i32 val, mem;
+    if (!has_feature(ctx, RX_FEATURE_FPU)) {
+        return false;
+    }
     mem = tcg_temp_new_i32();
     val = rx_load_source(ctx, mem, a->ld, MO_32, a->rs);
     gen_helper_fcmp(tcg_env, cpu_regs[a->rd], val);
     return true;
 }
 
-FCONVOP(FTOI, ftoi)
-FCONVOP(ROUND, round)
+FCONVOP(FTOI, ftoi, RX_FEATURE_FPU)
+FCONVOP(ROUND, round, RX_FEATURE_FPU)
+FCONVOP(FSQRT, fsqrt, RX_FEATURE_V2 | RX_FEATURE_FPU)
+FCONVOP(FTOU, ftou, RX_FEATURE_V2 | RX_FEATURE_FPU)
 
 /* itof rs, rd */
 /* itof dsp[rs], rd */
 static bool trans_ITOF(DisasContext *ctx, arg_ITOF * a)
 {
     TCGv_i32 val, mem;
+    if (!has_feature(ctx, RX_FEATURE_FPU)) {
+        return false;
+    }
     mem = tcg_temp_new_i32();
     val = rx_load_source(ctx, mem, a->ld, a->mi, a->rs);
     gen_helper_itof(cpu_regs[a->rd], tcg_env, val);
+    return true;
+}
+
+/* utof rs, rd */
+/* utof dsp[rs], rd */
+static bool trans_UTOF(DisasContext *ctx, arg_UTOF * a)
+{
+    TCGv_i32 val, mem;
+    if (!has_feature(ctx, RX_FEATURE_V2 | RX_FEATURE_FPU)) {
+        return false;
+    }
+    mem = tcg_temp_new_i32();
+    val = rx_load_source(ctx, mem, a->ld, a->mi, a->rs);
+    gen_helper_utof(cpu_regs[a->rd], tcg_env, val);
     return true;
 }
 
@@ -2111,8 +2827,18 @@ static bool trans_SETPSW(DisasContext *ctx, arg_SETPSW *a)
 /* mvtipl #imm */
 static bool trans_MVTIPL(DisasContext *ctx, arg_MVTIPL *a)
 {
+    int imm = a->imm;
+
+    /*
+     * The bits above the IPL field are ignored (measured on the RX72M).
+     * IPL[4] is RXv3e only, and always 0 in the non-secure world.
+     */
+    imm &= has_feature(ctx, RX_FEATURE_V3E) ? 0x1f : 0xf;
+    if (ctx_world(ctx) == RX_WORLD_NONSECURE) {
+        imm &= 0xf;
+    }
     if (is_privileged(ctx, 1)) {
-        tcg_gen_movi_i32(cpu_psw_ipl, a->imm);
+        tcg_gen_movi_i32(cpu_psw_ipl, imm);
         ctx->base.is_jmp = DISAS_UPDATE;
     }
     return true;
@@ -2151,6 +2877,7 @@ static bool trans_RTFI(DisasContext *ctx, arg_RTFI *a)
         tcg_gen_mov_i32(cpu_pc, cpu_bpc);
         tcg_gen_mov_i32(psw, cpu_bpsw);
         gen_helper_set_psw_rte(tcg_env, psw);
+        tcg_gen_movi_i32(cpu_li, 0);
         ctx->base.is_jmp = DISAS_EXIT;
     }
     return true;
@@ -2165,6 +2892,7 @@ static bool trans_RTE(DisasContext *ctx, arg_RTE *a)
         pop(ctx, cpu_pc);
         pop(ctx, psw);
         gen_helper_set_psw_rte(tcg_env, psw);
+        tcg_gen_movi_i32(cpu_li, 0);
         ctx->base.is_jmp = DISAS_EXIT;
     }
     return true;
@@ -2180,16 +2908,118 @@ static bool trans_BRK(DisasContext *ctx, arg_BRK *a)
 }
 
 /* int #imm */
+/* RXv3e: IVC.UIR restricts int in user mode */
+static void gen_int_check(DisasContext *ctx, TCGv_i32 vec, bool is_reg)
+{
+    if (has_feature(ctx, RX_FEATURE_V3E) &&
+        FIELD_EX32(ctx->tb_flags, PSW, PM)) {
+        gen_helper_int_check(tcg_env, vec, tcg_constant_i32(is_reg));
+    }
+}
+
 static bool trans_INT(DisasContext *ctx, arg_INT *a)
 {
     TCGv_i32 vec;
 
     tcg_debug_assert(a->imm < 0x100);
     vec = tcg_constant_i32(a->imm);
+    gen_int_check(ctx, vec, false);
     tcg_gen_movi_i32(cpu_pc, ctx->base.pc_next);
     gen_helper_rxint(tcg_env, vec);
     ctx->base.is_jmp = DISAS_NORETURN;
     return true;
+}
+
+/* int rs (RXv3e): the vector number is the lower 8 bits of rs */
+static bool trans_INT_r(DisasContext *ctx, arg_INT_r *a)
+{
+    TCGv_i32 vec;
+
+    if (!has_feature(ctx, RX_FEATURE_V3E)) {
+        return false;
+    }
+    vec = tcg_temp_new_i32();
+    tcg_gen_andi_i32(vec, cpu_regs[a->rs], 0xff);
+    gen_int_check(ctx, vec, true);
+    tcg_gen_movi_i32(cpu_pc, ctx->base.pc_next);
+    gen_helper_rxint(tcg_env, vec);
+    ctx->base.is_jmp = DISAS_NORETURN;
+    return true;
+}
+
+/* trcall #imm (RXv3e) */
+static bool trans_TRCALL(DisasContext *ctx, arg_TRCALL *a)
+{
+    if (!has_feature(ctx, RX_FEATURE_V3E)) {
+        return false;
+    }
+    if (is_privileged(ctx, 1)) {
+        gen_helper_trcall(tcg_env, tcg_constant_i32(a->imm),
+                          tcg_constant_i32(ctx->base.pc_next));
+        ctx->base.is_jmp = DISAS_EXIT;
+    }
+    return true;
+}
+
+/* trrte, trmvfc and trmvtc are for the root world only (RXv3e) */
+static bool root_only(DisasContext *ctx)
+{
+    return has_feature(ctx, RX_FEATURE_V3E) &&
+           ctx_world(ctx) == RX_WORLD_ROOT;
+}
+
+/* trrte */
+static bool trans_TRRTE(DisasContext *ctx, arg_TRRTE *a)
+{
+    if (!root_only(ctx)) {
+        return false;
+    }
+    if (is_privileged(ctx, 1)) {
+        gen_helper_trrte(tcg_env);
+        ctx->base.is_jmp = DISAS_EXIT;
+    }
+    return true;
+}
+
+/* cr of trmvfc / trmvtc: IVC, BPSW, BPC, ISP, INTB, EXTB, TRCTB, WINTB */
+static bool trmv_cr(int cr)
+{
+    return cr == 5 || (cr >= 8 && cr != 11);
+}
+
+/* trmvfc cr, rd */
+static bool trans_TRMVFC(DisasContext *ctx, arg_TRMVFC *a)
+{
+    if (!root_only(ctx) || !trmv_cr(a->cr)) {
+        return false;
+    }
+    if (is_privileged(ctx, 1)) {
+        gen_helper_trmvfc(cpu_regs[a->rd], tcg_env, tcg_constant_i32(a->cr));
+    }
+    return true;
+}
+
+static bool gen_trmvtc(DisasContext *ctx, int cr, TCGv_i32 val)
+{
+    if (!root_only(ctx) || !trmv_cr(cr)) {
+        return false;
+    }
+    if (is_privileged(ctx, 1)) {
+        gen_helper_trmvtc(tcg_env, tcg_constant_i32(cr), val);
+    }
+    return true;
+}
+
+/* trmvtc rs, cr */
+static bool trans_TRMVTC_r(DisasContext *ctx, arg_TRMVTC_r *a)
+{
+    return gen_trmvtc(ctx, a->cr, cpu_regs[a->rs]);
+}
+
+/* trmvtc #imm, cr */
+static bool trans_TRMVTC_i(DisasContext *ctx, arg_TRMVTC_i *a)
+{
+    return gen_trmvtc(ctx, a->cr, tcg_constant_i32(a->imm));
 }
 
 /* wait */
@@ -2207,6 +3037,7 @@ static void rx_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
     ctx->env = cpu_env(cs);
     ctx->tb_flags = ctx->base.tb->flags;
+    ctx->features = ctx->env->features;
 }
 
 static void rx_tr_tb_start(DisasContextBase *dcbase, CPUState *cs)
@@ -2302,11 +3133,11 @@ void rx_translate_init(void)
     ALLOC_REGISTER(psw_ipl, "PSW(IPL)");
     ALLOC_REGISTER(usp, "USP");
     ALLOC_REGISTER(fpsw, "FPSW");
+    ALLOC_REGISTER(extb, "EXTB");
+    ALLOC_REGISTER(li, "LI");
     ALLOC_REGISTER(bpsw, "BPSW");
     ALLOC_REGISTER(bpc, "BPC");
     ALLOC_REGISTER(isp, "ISP");
     ALLOC_REGISTER(fintv, "FINTV");
     ALLOC_REGISTER(intb, "INTB");
-    cpu_acc = tcg_global_mem_new_i64(tcg_env,
-                                     offsetof(CPURXState, acc), "ACC");
 }

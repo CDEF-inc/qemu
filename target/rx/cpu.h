@@ -20,6 +20,7 @@
 #define RX_CPU_H
 
 #include "qemu/bitops.h"
+#include "qemu/int128.h"
 #include "hw/core/registerfields.h"
 #include "cpu-qom.h"
 
@@ -40,7 +41,7 @@ FIELD(PSW, O, 3, 1)
 FIELD(PSW, I, 16, 1)
 FIELD(PSW, U, 17, 1)
 FIELD(PSW, PM, 20, 1)
-FIELD(PSW, IPL, 24, 4)
+FIELD(PSW, IPL, 24, 5)            /* IPL[4] on RXv3e only */
 
 /* FPSW define */
 REG32(FPSW, 0)
@@ -67,8 +68,82 @@ FIELD(FPSW, FX, 30, 1)
 FIELD(FPSW, FLAGS, 26, 4)
 FIELD(FPSW, FS, 31, 1)
 
+/* DPSW define (double-precision FPU; the same layout as the FPSW) */
+REG32(DPSW, 0)
+FIELD(DPSW, DRM, 0, 2)
+FIELD(DPSW, CAUSE, 2, 6)
+FIELD(DPSW, DCE, 7, 1)
+FIELD(DPSW, DDN, 8, 1)
+FIELD(DPSW, ENABLE, 10, 5)
+FIELD(DPSW, FLAGS, 26, 4)
+FIELD(DPSW, DFS, 31, 1)
+
+/* IVC define (RXv3e) */
+REG32(IVC, 0)
+FIELD(IVC, BWINM, 0, 8)
+FIELD(IVC, UIR, 16, 2)
+FIELD(IVC, NSIC, 24, 1)
+FIELD(IVC, EXCSE, 28, 1)
+
+/* WID define (RXv3e) */
+REG32(WID, 0)
+FIELD(WID, WID, 0, 2)
+FIELD(WID, BWID, 8, 2)
+FIELD(WID, BITW, 16, 2)
+FIELD(WID, BWI, 31, 1)
+
+/* WPRI define (RXv3e) */
+REG32(WPRI, 0)
+FIELD(WPRI, WIPL, 24, 5)
+
+/* TB flags: PSW.PM and PSW.U at their PSW positions, and the world */
+REG32(TB, 0)
+FIELD(TB, WORLD, 0, 2)
+
+/* The worlds of the RXv3e Protect Zone function */
+enum {
+    RX_WORLD_ROOT = 0,
+    RX_WORLD_SECURE = 1,
+    RX_WORLD_NONSECURE = 2,
+};
+
+/* The control registers that RXv3e implements once per world */
+enum {
+    RX_WCR_ISP, RX_WCR_INTB, RX_WCR_BPC, RX_WCR_BPSW, RX_WCR_EXTB, RX_WCR_IVC,
+    RX_WCR_NUM,
+};
+
+/* DECNT define */
+REG32(DECNT, 0)
+FIELD(DECNT, EHM, 0, 1)
+FIELD(DECNT, EHS, 16, 1)
+
 enum {
     NUM_REGS = 16,
+    RX_MAX_BANKS = 256,         /* save register banks (RXv3) */
+};
+
+/* A save register bank of the RXv3 register bank save function */
+typedef struct RXRegBank {
+    uint32_t regs[NUM_REGS - 1];        /* R1 to R15 */
+    uint32_t usp;
+    uint32_t fpsw;
+    Int128 acc[2];
+} RXRegBank;
+
+/* Instruction set and optional units of a CPU model */
+enum {
+    RX_FEATURE_V2   = 1 << 0,   /* RXv2 instructions */
+    RX_FEATURE_V3   = 1 << 1,   /* RXv3 instructions */
+    RX_FEATURE_V3E  = 1 << 2,   /* RXv3e instructions */
+    RX_FEATURE_FPU  = 1 << 3,   /* single-precision FPU */
+    RX_FEATURE_DFPU = 1 << 4,   /* double-precision FPU (RXv3 and later) */
+};
+
+/* Modes of the rac helper (RACW, RACL, RDACW, RDACL) */
+enum {
+    RX_RAC_ROUND = 1 << 0,      /* add 80000000h first (RACW, RACL) */
+    RX_RAC_LONG  = 1 << 1,      /* saturate to a longword (RACL, RDACL) */
 };
 
 typedef struct CPUArchState {
@@ -90,18 +165,39 @@ typedef struct CPUArchState {
     uint32_t intb;              /* interrupt vector */
     uint32_t fintv;
     uint32_t fpsw;
-    uint64_t acc;
+    Int128 acc[2];              /* accumulators A0 and A1, sign-extended */
+    uint32_t extb;              /* exception table register (RXv2) */
+    uint32_t li;                /* LI flag of MOVLI / MOVCO (RXv2) */
+    uint64_t dr[16];            /* double-precision FPU (RXv3): DR0-DR15 */
+    uint32_t dpsw;
+    uint32_t dcmr;
+    uint32_t decnt;
+    uint32_t depc;
+    /*
+     * RXv3e: isp, intb, bpc, bpsw, extb and ivc are those of the current
+     * world; world_cr keeps the other worlds' (RX_WCR_*).
+     */
+    uint32_t ivc;
+    uint32_t wid;
+    uint32_t wpri;
+    uint32_t trctb;
+    uint32_t wintb;
+    uint32_t world_cr[3][RX_WCR_NUM];
 
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
     /* Internal use */
+    uint32_t features;          /* RX_FEATURE_* of the CPU model */
+    uint32_t nr_banks;          /* number of save register banks */
+    RXRegBank banks[RX_MAX_BANKS];  /* undefined after a reset */
     uint32_t in_sleep;
     uint32_t req_irq;           /* Requested interrupt no (hard) */
     uint32_t req_ipl;           /* Requested interrupt level */
     uint32_t ack_irq;           /* execute irq */
     uint32_t ack_ipl;           /* execute ipl */
     float_status fp_status;
+    float_status dfp_status;    /* double-precision FPU */
     qemu_irq ack;               /* Interrupt acknowledge */
 } CPURXState;
 
@@ -129,6 +225,8 @@ struct RXCPUClass {
 
     DeviceRealize parent_realize;
     ResettablePhases parent_phases;
+    uint32_t features;          /* RX_FEATURE_* of the model */
+    uint32_t nr_banks;          /* save register banks of the model */
 };
 
 #define CPU_RESOLVING_TYPE TYPE_RX_CPU
@@ -140,11 +238,27 @@ hwaddr rx_cpu_get_phys_addr_debug(CPUState *cpu, vaddr addr);
 void rx_cpu_dump_state(CPUState *cpu, FILE *f, int flags);
 int rx_cpu_gdb_read_register(CPUState *cpu, GByteArray *buf, int reg);
 int rx_cpu_gdb_write_register(CPUState *cpu, uint8_t *buf, int reg);
+void rx_cpu_register_gdb_regs(CPUState *cs);
+void rx_cpu_set_dpsw(CPURXState *env, uint32_t dpsw);
 
 void rx_translate_init(void);
 void rx_translate_code(CPUState *cs, TranslationBlock *tb,
                        int *max_insns, vaddr pc, void *host_pc);
 void rx_cpu_unpack_psw(CPURXState *env, uint32_t psw, int rte);
+
+static inline bool rx_has_feature(CPURXState *env, uint32_t feature)
+{
+    return (env->features & feature) != 0;
+}
+
+/* The current world (RX_WORLD_*); always root before RXv3e */
+static inline int rx_world(CPURXState *env)
+{
+    return FIELD_EX32(env->wid, WID, WID);
+}
+
+void rx_world_switch(CPURXState *env, int world);
+uint32_t *rx_world_cr(CPURXState *env, int world, int idx);
 
 #define CPU_INTERRUPT_SOFT CPU_INTERRUPT_TGT_INT_0
 #define CPU_INTERRUPT_FIR  CPU_INTERRUPT_TGT_INT_1
