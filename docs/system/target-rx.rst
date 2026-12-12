@@ -16,6 +16,50 @@ This target emulated following devices.
 
 -  External memory 16MByte
 
+The core defaults to the RX62N's (RXv1 with the FPU). ``-cpu`` selects
+another core on the same board; the peripherals stay those of the RX62N.
+
+-  ``rx62n``: RXv1 with the FPU
+-  ``rxv1``: RXv1 without the FPU (RX100, RX200)
+-  ``rxv2``: RXv2 with the FPU
+-  ``rxv3``: RXv3 with the FPU and the double-precision FPU
+-  ``rxv3e``: RXv3e with the FPU and the double-precision FPU
+
+The units can be switched with the ``fpu`` and ``dfpu`` properties, for
+example ``-cpu rxv3,dfpu=off``. RXv3 cores have 16 save register banks for
+``save`` / ``rstr`` (as the RX72N); ``banks=N`` (0 to 256) changes that,
+and ``banks=0`` makes the instructions undefined. Instructions of an ISA or unit the core
+does not have raise the undefined instruction exception.
+
+RXv2 and later cores have the exception table register (EXTB), which
+moves the fixed vectors (all but reset), and the RXv2 instructions
+``movli``/``movco``, ``stz``/``stnz`` with a register source, the
+three-operand ``fadd``/``fsub``/``fmul``, ``fsqrt``, ``ftou`` and ``utof``.
+RXv2 and later cores also have the second accumulator A1, 72-bit
+accumulators and the RXv2 DSP instructions (``emaca``, ``emsba``,
+``emula``, ``maclh``, ``msbhi``, ``msblh``, ``msblo``, ``mullh``,
+``mvfacgu``, ``mvfaclo``, ``mvtacgu``, ``racl``, ``rdacl``, ``rdacw``, and
+the A1 and shift forms of the RXv1 ones).
+
+RXv3 and later cores add ``bfmov``, ``bfmovz``, the three-operand ``xor``
+and the register bank save function (``save``, ``rstr``).
+
+``rxv3e`` cores have the CPU side of the Protect Zone function: the root,
+secure and non-secure worlds (WID), the control registers that each world
+has its own copy of (ISP, INTB, BPC, BPSW, EXTB, IVC), the access rules of
+the control registers per world, IVC, WPRI, TRCTB and WINTB, the
+instructions ``trcall``, ``trrte``, ``trmvfc``, ``trmvtc`` and ``int Rs``,
+and a 5-bit PSW.IPL (4 bits in the non-secure world). Interrupts that
+cause world transitions, secure exceptions and the non-secure interrupt
+control (IVC.NSIC) need interrupt controller and memory protection support
+that the RX62N based boards do not have.
+
+With ``dfpu`` (the default on ``rxv3`` and ``rxv3e``), the double-precision
+FPU: DR0-DR15, the control registers DPSW, DCMR, DECNT and DEPC, and its 21
+instructions. Double-precision floating-point exceptions are reported as an
+interrupt request to the interrupt controller; the RX62N based boards have
+no source for that request, so it is only recorded in DEPC and DECNT.
+
 Example of ``qemu-system-rx`` usage for RX is shown below:
 
 Download ``<u-boot_image_file>`` from

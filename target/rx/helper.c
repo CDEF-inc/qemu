@@ -28,17 +28,71 @@ void rx_cpu_unpack_psw(CPURXState *env, uint32_t psw, int rte)
 {
     if (env->psw_pm == 0) {
         env->psw_ipl = FIELD_EX32(psw, PSW, IPL);
+        if (!rx_has_feature(env, RX_FEATURE_V3E) ||
+            rx_world(env) == RX_WORLD_NONSECURE) {
+            /* IPL[4] is RXv3e only, and always 0 in the non-secure world */
+            env->psw_ipl &= 0xf;
+        }
         if (rte) {
             /* PSW.PM can write RTE and RTFI */
             env->psw_pm = FIELD_EX32(psw, PSW, PM);
         }
         env->psw_u = FIELD_EX32(psw, PSW, U);
+        if (env->psw_pm) {
+            /* The transition to user mode sets PSW.U (manual 1.4.2) */
+            env->psw_u = 1;
+        }
         env->psw_i = FIELD_EX32(psw, PSW, I);
     }
     env->psw_o = FIELD_EX32(psw, PSW, O) << 31;
     env->psw_s = FIELD_EX32(psw, PSW, S) << 31;
     env->psw_z = 1 - FIELD_EX32(psw, PSW, Z);
     env->psw_c = FIELD_EX32(psw, PSW, C);
+}
+
+/*
+ * RXv3e worlds: the control register idx (RX_WCR_*) of a world. For the
+ * current world that is the register in env; its ISP is R0 while PSW.U
+ * is 0, so callers read and write the ISP through rx_world_isp_*.
+ */
+uint32_t *rx_world_cr(CPURXState *env, int world, int idx)
+{
+    if (world != rx_world(env)) {
+        return &env->world_cr[world][idx];
+    }
+    switch (idx) {
+    case RX_WCR_ISP:
+        return env->psw_u ? &env->isp : &env->regs[0];
+    case RX_WCR_INTB:
+        return &env->intb;
+    case RX_WCR_BPC:
+        return &env->bpc;
+    case RX_WCR_BPSW:
+        return &env->bpsw;
+    case RX_WCR_EXTB:
+        return &env->extb;
+    default:
+        return &env->ivc;
+    }
+}
+
+/* Make another world current, exchanging its banked control registers */
+void rx_world_switch(CPURXState *env, int world)
+{
+    int cur = rx_world(env);
+    int i;
+
+    g_assert(world <= RX_WORLD_NONSECURE);
+    if (world == cur) {
+        return;
+    }
+    for (i = 0; i < RX_WCR_NUM; i++) {
+        uint32_t *reg = rx_world_cr(env, cur, i);
+
+        env->world_cr[cur][i] = *reg;
+        *reg = env->world_cr[world][i];
+    }
+    env->wid = FIELD_DP32(env->wid, WID, WID, world);
 }
 
 void rx_cpu_do_interrupt(CPUState *cs)
@@ -61,7 +115,8 @@ void rx_cpu_do_interrupt(CPUState *cs)
         env->bpc = env->pc;
         env->bpsw = save_psw;
         env->pc = env->fintv;
-        env->psw_ipl = 15;
+        /* The level of the accepted interrupt, as for a normal one */
+        env->psw_ipl = env->ack_ipl;
         cpu_reset_interrupt(cs, CPU_INTERRUPT_FIR);
         qemu_set_irq(env->ack, env->ack_irq);
         qemu_plugin_vcpu_interrupt_cb(cs, last_pc);
@@ -87,13 +142,21 @@ void rx_cpu_do_interrupt(CPUState *cs)
         cpu_stl_le_data(env, env->isp, env->pc);
 
         if (vec < 0x100) {
-            env->pc = cpu_ldl_le_data(env, 0xffffff80 + vec * 4);
+            env->pc = cpu_ldl_le_data(env, env->extb + vec * 4);
         } else {
             env->pc = cpu_ldl_le_data(env, env->intb + (vec & 0xff) * 4);
         }
 
         if (vec == 30) {
-            /* Non-maskable interrupt */
+            /*
+             * Non-maskable interrupt: IPL 15, or on RXv3e 1Fh, and 0Fh in
+             * the non-secure world (RXv3e manual 5.5.8).
+             */
+            env->psw_ipl = 15;
+            if (rx_has_feature(env, RX_FEATURE_V3E) &&
+                rx_world(env) != RX_WORLD_NONSECURE) {
+                env->psw_ipl = 0x1f;
+            }
             qemu_plugin_vcpu_interrupt_cb(cs, last_pc);
         } else {
             qemu_plugin_vcpu_exception_cb(cs, last_pc);
@@ -135,9 +198,14 @@ bool rx_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
         env->ack_ipl = env->req_ipl;
         accept = 1;
     }
-    /* hardware interrupt (FIR) */
+    /*
+     * hardware interrupt (FIR): accepted, like a normal one, above the
+     * current IPL, which becomes the interrupt's level
+     */
     if ((interrupt_request & CPU_INTERRUPT_FIR) &&
-        env->psw_i && (env->psw_ipl < 15)) {
+        env->psw_i && (env->psw_ipl < env->req_ipl)) {
+        env->ack_irq = env->req_irq;
+        env->ack_ipl = env->req_ipl;
         accept = 1;
     }
     if (accept) {
