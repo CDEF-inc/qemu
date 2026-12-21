@@ -186,6 +186,12 @@ config AUX
 config UNIMP
     bool
 
+config RENESAS_CAC
+    bool
+
+config RX74_SYSC
+    bool
+
 config LED
     bool
 

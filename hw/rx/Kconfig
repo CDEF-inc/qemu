@@ -5,6 +5,17 @@ config RX62N_MCU
     select RENESAS_CMT
     select RENESAS_SCI
 
+config RX74M
+    bool
+    default y
+    depends on RX
+    select RX_ICU
+    select RENESAS_CMT
+    select RENESAS_CMTW
+    select RENESAS_CAC
+    select RX74_SYSC
+    select UNIMP
+
 config RX_GDBSIM
     bool
     default y

@@ -39,6 +39,8 @@ REG8(DTCER, 0x100)
 REG8(IER, 0x200)
 REG8(SWINTR, 0x2e0)
   FIELD(SWINTR, SWINT, 0, 1)
+REG8(SWINT2R, 0x2e1)
+  FIELD(SWINT2R, SWINT2, 0, 1)
 REG16(FIR, 0x2f0)
   FIELD(FIR, FVCT, 0,  8)
   FIELD(FIR, FIEN, 15, 1)
@@ -61,30 +63,50 @@ REG8(NMICLR, 0x582)
 REG8(NMICR, 0x583)
   FIELD(NMICR, NMIMD, 3, 1)
 
-static void set_irq(RXICUState *icu, int n_IRQ, int req)
+/*
+ * Request the CPU the enabled pending interrupt with the highest priority
+ * (of several, the one with the lowest vector number), if its priority is not
+ * 0. The CPU compares the priority with PSW.IPL. This runs after each change
+ * of a request, IER, IPR or FIR, so that a request that is masked or waits at
+ * the CPU gives way to one of a higher priority.
+ */
+static void rxicu_update(RXICUState *icu)
 {
-    if ((icu->fir & R_FIR_FIEN_MASK) &&
-        (icu->fir & R_FIR_FVCT_MASK) == n_IRQ) {
-        qemu_set_irq(icu->_fir, req);
-    } else {
-        qemu_set_irq(icu->_irq, req);
+    int fvct = -1;
+    int best = -1;
+    int pri = 0;
+    int level;
+    bool fast;
+    int i;
+
+    if (icu->fir & R_FIR_FIEN_MASK) {
+        fvct = icu->fir & R_FIR_FVCT_MASK;
     }
-}
+    for (i = 1; i < NR_IRQS; i++) {
+        int ipr;
 
-static uint16_t rxicu_level(RXICUState *icu, unsigned n)
-{
-    return (icu->ipr[icu->map[n]] << 8) | n;
-}
-
-static void rxicu_request(RXICUState *icu, int n_IRQ)
-{
-    int enable;
-
-    enable = icu->ier[n_IRQ / 8] & (1 << (n_IRQ & 7));
-    if (n_IRQ > 0 && enable != 0 && qatomic_read(&icu->req_irq) < 0) {
-        qatomic_set(&icu->req_irq, n_IRQ);
-        set_irq(icu, n_IRQ, rxicu_level(icu, n_IRQ));
+        if (!icu->ir[i] || !(icu->ier[i / 8] & (1 << (i & 7)))) {
+            continue;
+        }
+        ipr = icu->ipr[icu->map[i]];
+        if (ipr > pri || (ipr == pri && pri > 0 && i == fvct)) {
+            best = i;
+            pri = ipr;
+        }
     }
+
+    level = best < 0 ? 0 : (pri << 8) | best;
+    fast = best >= 0 && best == fvct;
+    if (best == icu->req_irq && level == icu->req_level &&
+        fast == icu->req_fast) {
+        return;
+    }
+    icu->req_irq = best;
+    icu->req_level = level;
+    icu->req_fast = fast;
+    /* The CPU has one request: withdraw the other line first. */
+    qemu_set_irq(fast ? icu->_irq : icu->_fir, 0);
+    qemu_set_irq(fast ? icu->_fir : icu->_irq, level);
 }
 
 static void rxicu_set_irq(void *opaque, int n_IRQ, int level)
@@ -124,49 +146,37 @@ static void rxicu_set_irq(void *opaque, int n_IRQ, int level)
     }
     if (issue == 0 && src->sense == TRG_LEVEL) {
         icu->ir[n_IRQ] = 0;
-        if (qatomic_read(&icu->req_irq) == n_IRQ) {
-            /* clear request */
-            set_irq(icu, n_IRQ, 0);
-            qatomic_set(&icu->req_irq, -1);
-        }
+        rxicu_update(icu);
         return;
     }
     if (issue) {
         icu->ir[n_IRQ] = 1;
-        rxicu_request(icu, n_IRQ);
+        rxicu_update(icu);
     }
 }
 
-static void rxicu_ack_irq(void *opaque, int no, int level)
+/* The CPU has accepted the interrupt n_IRQ and dropped its request line. */
+static void rxicu_ack_irq(void *opaque, int no, int n_IRQ)
 {
     RXICUState *icu = opaque;
-    int i;
-    int n_IRQ;
-    int max_pri;
 
-    n_IRQ = qatomic_read(&icu->req_irq);
-    if (n_IRQ < 0) {
+    if (n_IRQ <= 0 || n_IRQ >= NR_IRQS) {
         return;
     }
-    qatomic_set(&icu->req_irq, -1);
     if (icu->src[n_IRQ].sense != TRG_LEVEL) {
         icu->ir[n_IRQ] = 0;
     }
+    icu->req_irq = -1;
+    icu->req_level = 0;
+    icu->req_fast = false;
+    rxicu_update(icu);
+}
 
-    max_pri = 0;
-    n_IRQ = -1;
-    for (i = 0; i < NR_IRQS; i++) {
-        if (icu->ir[i]) {
-            if (max_pri < icu->ipr[icu->map[i]]) {
-                n_IRQ = i;
-                max_pri = icu->ipr[icu->map[i]];
-            }
-        }
-    }
-
-    if (n_IRQ >= 0) {
-        rxicu_request(icu, n_IRQ);
-    }
+/* An edge of an internal (software interrupt) source */
+static void rxicu_pulse(RXICUState *icu, int n_IRQ)
+{
+    rxicu_set_irq(icu, n_IRQ, 1);
+    rxicu_set_irq(icu, n_IRQ, 0);
 }
 
 static uint64_t icu_read(void *opaque, hwaddr addr, unsigned size)
@@ -189,10 +199,11 @@ static uint64_t icu_read(void *opaque, hwaddr addr, unsigned size)
     case A_IER ... A_IER + 0x1f:
         return icu->ier[reg];
     case A_SWINTR:
+    case A_SWINT2R:
         return 0;
     case A_FIR:
         return icu->fir & (R_FIR_FIEN_MASK | R_FIR_FVCT_MASK);
-    case A_IPR ... A_IPR + 0x8f:
+    case A_IPR ... A_IPR + 0xff:
         return icu->ipr[reg] & R_IPR_IPR_MASK;
     case A_DMRSR:
     case A_DMRSR + 4:
@@ -233,6 +244,7 @@ static void icu_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     case A_IR ... A_IR + 0xff:
         if (icu->src[reg].sense != TRG_LEVEL && val == 0) {
             icu->ir[reg] = 0;
+            rxicu_update(icu);
         }
         break;
     case A_DTCER ... A_DTCER + 0xff:
@@ -241,17 +253,27 @@ static void icu_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         break;
     case A_IER ... A_IER + 0x1f:
         icu->ier[reg] = val;
+        rxicu_update(icu);
         break;
     case A_SWINTR:
         if (val & R_SWINTR_SWINT_MASK) {
             qemu_irq_pulse(icu->_swi);
         }
         break;
+    case A_SWINT2R:
+        if (!icu->has_swint2) {
+            qemu_log_mask(LOG_GUEST_ERROR, "rx_icu: no SWINT2R\n");
+        } else if (val & R_SWINT2R_SWINT2_MASK) {
+            rxicu_pulse(icu, SWI2);
+        }
+        break;
     case A_FIR:
         icu->fir = val & (R_FIR_FIEN_MASK | R_FIR_FVCT_MASK);
+        rxicu_update(icu);
         break;
-    case A_IPR ... A_IPR + 0x8f:
+    case A_IPR ... A_IPR + 0xff:
         icu->ipr[reg] = val & R_IPR_IPR_MASK;
+        rxicu_update(icu);
         break;
     case A_DMRSR:
     case A_DMRSR + 4:
@@ -318,6 +340,24 @@ static void rxicu_realize(DeviceState *dev, Error **errp)
     icu->req_irq = -1;
 }
 
+static void rxicu_reset_hold(Object *obj, ResetType type)
+{
+    RXICUState *icu = RX_ICU(obj);
+
+    memset(icu->ir, 0, sizeof(icu->ir));
+    memset(icu->dtcer, 0, sizeof(icu->dtcer));
+    memset(icu->ier, 0, sizeof(icu->ier));
+    memset(icu->ipr, 0, sizeof(icu->ipr));
+    memset(icu->dmasr, 0, sizeof(icu->dmasr));
+    icu->fir = 0;
+    icu->nmisr = 0;
+    icu->nmier = 0;
+    icu->nmiclr = 0;
+    icu->nmicr = 0;
+    /* Withdraws a request at the CPU. */
+    rxicu_update(icu);
+}
+
 static void rxicu_init(Object *obj)
 {
     SysBusDevice *d = SYS_BUS_DEVICE(obj);
@@ -336,13 +376,13 @@ static void rxicu_init(Object *obj)
 
 static const VMStateDescription vmstate_rxicu = {
     .name = "rx-icu",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(ir, RXICUState, NR_IRQS),
         VMSTATE_UINT8_ARRAY(dtcer, RXICUState, NR_IRQS),
         VMSTATE_UINT8_ARRAY(ier, RXICUState, NR_IRQS / 8),
-        VMSTATE_UINT8_ARRAY(ipr, RXICUState, 142),
+        VMSTATE_UINT8_ARRAY(ipr, RXICUState, NR_IRQS),
         VMSTATE_UINT8_ARRAY(dmasr, RXICUState, 4),
         VMSTATE_UINT16(fir, RXICUState),
         VMSTATE_UINT8(nmisr, RXICUState),
@@ -350,6 +390,8 @@ static const VMStateDescription vmstate_rxicu = {
         VMSTATE_UINT8(nmiclr, RXICUState),
         VMSTATE_UINT8(nmicr, RXICUState),
         VMSTATE_INT16(req_irq, RXICUState),
+        VMSTATE_UINT16(req_level, RXICUState),
+        VMSTATE_BOOL(req_fast, RXICUState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -359,13 +401,16 @@ static const Property rxicu_properties[] = {
                       qdev_prop_uint8, uint8_t),
     DEFINE_PROP_ARRAY("trigger-level", RXICUState, nr_sense, init_sense,
                       qdev_prop_uint8, uint8_t),
+    DEFINE_PROP_BOOL("swint2", RXICUState, has_swint2, false),
 };
 
 static void rxicu_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->realize = rxicu_realize;
+    rc->phases.hold = rxicu_reset_hold;
     dc->vmsd = &vmstate_rxicu;
     device_class_set_props(dc, rxicu_properties);
 }
