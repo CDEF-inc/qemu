@@ -25,6 +25,9 @@ enum {
     RX74_MCLK_CMTW1,
     RX74_MCLK_CAC,
     RX74_MCLK_GPTW,     /* GTCLK = PCLKD */
+    RX74_MCLK_ADC,      /* ADCLK = ADCCLK */
+    RX74_MCLK_DAC,
+    RX74_MCLK_TEMPS,
     RX74_NR_MCLK
 };
 

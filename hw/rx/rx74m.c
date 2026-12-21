@@ -57,6 +57,10 @@
 #define RX74M_CMTW_BASE     0x87826100
 #define RX74M_CMTW_STRIDE   0x40
 
+#define RX74M_ADC_BASE      0x87438000
+#define RX74M_DAC_BASE      0x87833000
+#define RX74M_TEMPS_BASE    0x87835000
+#define RX74M_TSCDR_BASE    0x86c12da0
 #define RX74M_GPTW_BASE     0x8742bf00
 #define RX74M_PORT_BASE     0x87c00000
 
@@ -126,6 +130,39 @@ static bool rx74m_realize_port(RX74MState *s, Error **errp)
         qdev_connect_gpio_out(DEVICE(&s->gptw), rx74m_gptw_pins[i].gptw_out,
                               qdev_get_gpio_in_named(port, "func", i));
     }
+    return true;
+}
+
+/* The A/D converter with the D/A converter and temperature sensor */
+static bool rx74m_realize_analog(RX74MState *s, Error **errp)
+{
+    DeviceState *sysc = DEVICE(&s->sysc);
+
+    qdev_connect_clock_in(DEVICE(&s->dac), "pclk",
+                          qdev_get_clock_out(sysc, "dac-pck"));
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->dac), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->dac), 0, RX74M_DAC_BASE);
+
+    qdev_connect_clock_in(DEVICE(&s->temps), "pclk",
+                          qdev_get_clock_out(sysc, "temps-pck"));
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->temps), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->temps), 0, RX74M_TEMPS_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->temps), 1, RX74M_TSCDR_BASE);
+
+    qdev_connect_clock_in(DEVICE(&s->adc), "adclk",
+                          qdev_get_clock_out(sysc, "adc-adclk"));
+    object_property_set_link(OBJECT(&s->adc), "dac", OBJECT(&s->dac),
+                             &error_abort);
+    object_property_set_link(OBJECT(&s->adc), "temps", OBJECT(&s->temps),
+                             &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->adc), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, RX74M_ADC_BASE);
     return true;
 }
 
@@ -243,7 +280,9 @@ static void rx74m_mcu_realize(DeviceState *dev, Error **errp)
                         RX74M_CAC_BASE + i * RX74M_CAC_STRIDE);
     }
 
-    rx74m_realize_port(s, errp);
+    if (rx74m_realize_port(s, errp)) {
+        rx74m_realize_analog(s, errp);
+    }
 }
 
 static void rx74m_mcu_init(Object *obj)
@@ -268,6 +307,9 @@ static void rx74m_mcu_init(Object *obj)
     }
     object_initialize_child(obj, "gptw", &s->gptw, TYPE_RENESAS_GPTW);
     object_initialize_child(obj, "port", &s->port, TYPE_RX74_PORT);
+    object_initialize_child(obj, "adc", &s->adc, TYPE_RENESAS_ADC16H);
+    object_initialize_child(obj, "dac", &s->dac, TYPE_RENESAS_DAC12);
+    object_initialize_child(obj, "temps", &s->temps, TYPE_RX74_TEMPS);
 }
 
 static void rx74m_mcu_class_init(ObjectClass *klass, const void *data)

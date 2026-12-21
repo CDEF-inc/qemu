@@ -97,13 +97,22 @@ memory and registers at their secure addresses:
    interrupt and the software interrupts SWINT and SWINT2
 -  Clock generation circuit: main clock (24 MHz), MOCO, PLL1 output P and the
    dividers of the system clocks, with the write protection (PRCR_S)
--  Module stop (MSTPCRx): a stopped timer or CAC does not answer
+-  Module stop (MSTPCRx): a stopped peripheral does not answer
 -  Compare match timers CMT0 to CMT3 (interrupts of CMT0 and CMT1) and CMTW0,
    CMTW1 (the compare match with CMWCOR)
 -  Clock frequency accuracy measurement circuit (CAC0 to CAC2)
 -  I/O ports with the pin function selection (PmnPFS, PWPR_S)
 -  General PWM timer GPTW0 to GPTW15: the sawtooth-wave PWM mode counting
    up, with the output on PF05 (GTIOC8B, the board's LED1)
+-  16-bit A/D converter (ADC16H) unit 0 in the SAR mode, started by
+   software: AN000 to AN035 from the properties ``an0-uv`` to ``an35-uv``
+   of ``/machine/mcu/adc`` (microvolts of VREFH0 = 3.3 V), the
+   self-diagnosis, the internal reference voltage, the temperature sensor
+   and the D/A converter outputs
+-  12-bit D/A converter (DAC12) channels 0 and 1, to the A/D converter
+-  Temperature sensor (TEMPS) at the ``temperature`` property of
+   ``/machine/mcu/temps`` (m°C, 25 °C by default), with an EK-RX74M's
+   calibration data (TSCDR 1382, TSCDR2 830)
 
 Oscillators, PLL1 and voltage scaling are ready at once. Memory protection
 between the worlds, the non-secure addresses, the selectable and group
