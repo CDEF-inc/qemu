@@ -302,6 +302,40 @@ static void test_gptw(void)
     writel(GPTW8, 0xa500);
     writel(GPTW8 + 0x64, 9);
     g_assert_cmpuint(readl(GPTW8 + 0x64), ==, 9);
+
+    /*
+     * GTCNT above GTPR counts on to the overflow: the compare match at
+     * 110 comes, no cycle end there. TPCS 0: 125 ns per count; GTIOB
+     * goes high at a compare match and keeps its level at a cycle end.
+     */
+    writel(GPTW8 + 0x30, 1);
+    writel(GPTW8 + 0x34, 1 << 24 | 2 << 16);
+    writel(GPTW8 + 0x40, 0);
+    writel(GPTW8 + 0x64, 50);
+    writel(GPTW8 + 0x50, 110);
+    writel(GPTW8 + 0x48, 100);
+    writel(GPTW8 + 0x2c, 1);
+    clock_step(1000);
+    g_assert_false(pf05());
+    g_assert_cmpuint(readl(GPTW8 + 0x48), ==, 108);
+    clock_step(500);
+    g_assert_true(pf05());
+    g_assert_cmpuint(readl(GPTW8 + 0x48), ==, 112);
+
+    /* A new TPCS while running moves the next compare match. */
+    writel(GPTW8 + 0x2c, 0);
+    writel(GPTW8 + 0x34, 1 << 24 | 2 << 16);
+    writel(GPTW8 + 0x64, 1000);
+    writel(GPTW8 + 0x50, 100);
+    writel(GPTW8 + 0x48, 0);
+    writel(GPTW8 + 0x2c, 10 << 23 | 1);
+    g_assert_false(pf05());
+    writel(GPTW8 + 0x2c, 1);
+    clock_step(12000);
+    g_assert_false(pf05());
+    clock_step(1000);
+    g_assert_true(pf05());
+    writel(GPTW8 + 0x2c, 0);
 }
 
 static void test_swint(void)

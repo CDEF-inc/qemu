@@ -179,7 +179,11 @@ static void gptw_run_to(GPTWChannel *c, uint64_t ticks)
             return;
         }
         c->ticks += step;
-        if (c->cnt + step > c->gtpr || c->cnt + step > UINT32_MAX) {
+        /*
+         * The cycle ends after GTPR, or at the overflow when the counter
+         * is above GTPR; a compare match above GTPR is not the end.
+         */
+        if (c->cnt + step > (c->cnt > c->gtpr ? UINT32_MAX : c->gtpr)) {
             c->cnt = 0;
             gptw_cycle_end(c);
         } else {
@@ -327,8 +331,9 @@ static void gptw_ch_write(GPTWChannel *c, hwaddr reg, uint32_t val,
         }
         c->gtcr = (c->gtcr & R_GTCR_CST_MASK) |
                   (val & 0xff878f30);
+        /* Also reschedules with a new TPCS while CST stays 1 */
         gptw_start_stop(c, val & R_GTCR_CST_MASK, now);
-        return;
+        break;
     case A_GTUDDTYC:
         c->gtuddtyc = val & 0x1f0f0003;
         if (!(c->gtcr & R_GTCR_CST_MASK)) {
