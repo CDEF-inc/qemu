@@ -19,6 +19,9 @@
 #define OSCSF       0x8701903c
 #define PLLCCR2     0x8701904c
 #define PRCR_S      0x870193fa
+#define MSTPCRC     0x87803008
+#define CAC0        0x87802400
+#define CAC1        0x87802480
 #define MSTPCRF     0x87803014
 #define CMSTR0      0x87826000
 #define CMCR0       0x87826002
@@ -151,6 +154,45 @@ static void test_cmtw(void)
     g_assert_cmphex(readb(ICU_IR(CMWI0)), ==, 1);
 }
 
+/* CACR0 to CACR2, the limits, then start; the flags after `ns` */
+static uint8_t cac_measure(uint32_t cac, uint8_t cacr1, uint8_t cacr2,
+                           uint16_t count, int64_t ns)
+{
+    writeb(cac + 1, cacr1);
+    writeb(cac + 2, cacr2);
+    writew(cac + 6, count);
+    writew(cac + 8, count);
+    writeb(cac, 1);
+    clock_step(ns);
+    return readb(cac + 4);
+}
+
+static void test_cac(void)
+{
+    qtest_system_reset(global_qtest);
+    writel(MSTPCRC, readl(MSTPCRC) & ~1u);
+
+    /*
+     * PCLKB 60 MHz against PLL1P / 16 = 30 MHz, 32 cycles: exactly 64,
+     * although the 1.0667 us period has no whole number of ns
+     */
+    clock_480mhz();
+    g_assert_cmphex(cac_measure(CAC1, 5 << 1, 1 << 1 | 1, 64, 3000), ==, 2);
+    g_assert_cmpuint(readw(CAC1 + 0xa), ==, 64);
+    writeb(CAC1, 0);
+
+    /* A reference that starts later: the main clock, stopped after reset */
+    qtest_system_reset(global_qtest);
+    writel(MSTPCRC, readl(MSTPCRC) & ~1u);
+    g_assert_cmphex(cac_measure(CAC0, 3 << 1, 0 << 1 | 1, 10, 10000), ==, 0);
+    writew(PRCR_S, 0xa501);
+    writeb(MOSCCR, 0);
+    clock_step(3000);
+    /* MOCO 8 MHz against 24 MHz / 32: 10.67 cycles */
+    g_assert_cmphex(readb(CAC0 + 4), ==, 2);
+    g_assert_cmpuint(readw(CAC0 + 0xa), ==, 10);
+}
+
 static void test_swint(void)
 {
     qtest_system_reset(global_qtest);
@@ -183,6 +225,7 @@ int main(int argc, char **argv)
     qtest_add_func("/rx74m/cmt/clock", test_cmt_clock);
     qtest_add_func("/rx74m/cmt/irq", test_cmt_irq);
     qtest_add_func("/rx74m/cmtw", test_cmtw);
+    qtest_add_func("/rx74m/cac", test_cac);
     qtest_add_func("/rx74m/icu/swint", test_swint);
     qtest_add_func("/rx74m/icu/reset", test_icu_reset);
 

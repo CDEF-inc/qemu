@@ -58,25 +58,38 @@ static uint32_t cac_clock_hz(RenesasCACState *s, unsigned sel)
     return 0;
 }
 
-/* The time between two valid edges of the reference, 0 if there are none */
-static uint64_t cac_period_ns(RenesasCACState *s)
+/*
+ * The frequency of the valid edges of the reference, before its divider
+ * (both edges count twice); 0 if there are none
+ */
+static uint64_t cac_edge_hz(RenesasCACState *s)
 {
-    static const uint16_t div[4] = { 32, 128, 1024, 8192 };
-    uint32_t hz;
+    uint64_t hz;
 
     if (!(s->cacr2 & R_CACR2_RPS_MASK)) {
         qemu_log_mask(LOG_UNIMP, "renesas_cac: CACREF not implemented\n");
         return 0;
     }
     hz = cac_clock_hz(s, FIELD_EX32(s->cacr2, CACR2, RSCS));
-    if (!hz) {
-        return 0;
-    }
     if (FIELD_EX32(s->cacr1, CACR1, EDGES) == 2) {
         hz *= 2;
     }
-    return muldiv64(div[FIELD_EX32(s->cacr2, CACR2, RCDS)],
-                    NANOSECONDS_PER_SECOND, hz);
+    return hz;
+}
+
+static uint32_t cac_ref_div(RenesasCACState *s)
+{
+    static const uint16_t div[4] = { 32, 128, 1024, 8192 };
+
+    return div[FIELD_EX32(s->cacr2, CACR2, RCDS)];
+}
+
+/* The time between two valid edges of the reference, 0 if there are none */
+static uint64_t cac_period_ns(RenesasCACState *s)
+{
+    uint64_t hz = cac_edge_hz(s);
+
+    return hz ? muldiv64(cac_ref_div(s), NANOSECONDS_PER_SECOND, hz) : 0;
 }
 
 static void cac_schedule(RenesasCACState *s)
@@ -102,9 +115,10 @@ static void cac_edge(void *opaque)
     uint64_t n;
 
     if (s->started) {
-        n = muldiv64(cac_period_ns(s),
+        /* From the ratio of the clocks: the period in ns is rounded. */
+        n = muldiv64(cac_ref_div(s),
                      cac_clock_hz(s, FIELD_EX32(s->cacr1, CACR1, FMCS)),
-                     NANOSECONDS_PER_SECOND) /
+                     cac_edge_hz(s)) /
             tcss[FIELD_EX32(s->cacr1, CACR1, TCSS)];
         if (n > UINT16_MAX) {
             s->castr |= R_CASTR_OVFF_MASK;
@@ -215,7 +229,8 @@ static const MemoryRegionOps cac_ops = {
     .impl.max_access_size = 2,
 };
 
-static void cac_pck_update(void *opaque, ClockEvent event)
+/* A change of PCLKB or of a clock to measure starts the measurement again. */
+static void cac_clock_update(void *opaque, ClockEvent event)
 {
     RenesasCACState *s = opaque;
 
@@ -246,10 +261,12 @@ static void cac_init(Object *obj)
 
     memory_region_init_io(&s->iomem, obj, &cac_ops, s, TYPE_RENESAS_CAC, 0xc);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
-    s->pck = qdev_init_clock_in(dev, "pck", cac_pck_update, s, ClockUpdate);
-    s->mosc = qdev_init_clock_in(dev, "mosc", NULL, NULL, 0);
-    s->moco = qdev_init_clock_in(dev, "moco", NULL, NULL, 0);
-    s->pll = qdev_init_clock_in(dev, "pll", NULL, NULL, 0);
+    s->pck = qdev_init_clock_in(dev, "pck", cac_clock_update, s, ClockUpdate);
+    s->mosc = qdev_init_clock_in(dev, "mosc", cac_clock_update, s,
+                                 ClockUpdate);
+    s->moco = qdev_init_clock_in(dev, "moco", cac_clock_update, s,
+                                 ClockUpdate);
+    s->pll = qdev_init_clock_in(dev, "pll", cac_clock_update, s, ClockUpdate);
     timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, cac_edge, s);
 }
 
