@@ -25,6 +25,7 @@
 #include "qemu/log.h"
 #include "hw/core/irq.h"
 #include "hw/core/registerfields.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/timer/renesas_cmt.h"
 #include "migration/vmstate.h"
@@ -125,8 +126,9 @@ static void update_events(RCMTState *cmt, int ch, int64_t now)
 {
     uint64_t counts, to_match, period, next;
 
-    if (!cmt_running(cmt, ch)) {
+    if (!cmt_running(cmt, ch) || !cmt->input_freq) {
         /* count disable, so not happened next event. */
+        timer_del(&cmt->timer[ch]);
         return;
     }
     counts = cmt_counts(cmt, ch, now);
@@ -142,12 +144,26 @@ static void update_events(RCMTState *cmt, int ch, int64_t now)
                                                 cmt->input_freq));
 }
 
+/* A stopped module (its clock is gated) ignores accesses. */
+static bool cmt_stopped(RCMTState *cmt, hwaddr offset)
+{
+    if (cmt->input_freq) {
+        return false;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "renesas_cmt: access to 0x%" HWADDR_PRIX
+                                   " while the module is stopped\n", offset);
+    return true;
+}
+
 static uint64_t cmt_read(void *opaque, hwaddr offset, unsigned size)
 {
     RCMTState *cmt = opaque;
     int ch = offset / 0x08;
     uint64_t ret;
 
+    if (cmt_stopped(cmt, offset)) {
+        return 0;
+    }
     if (offset == A_CMSTR) {
         ret = 0;
         ret = FIELD_DP16(ret, CMSTR, STR,
@@ -202,6 +218,9 @@ static void cmt_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
     /* Both channels of a CMSTR write start or stop at the same time. */
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
+    if (cmt_stopped(cmt, offset)) {
+        return;
+    }
     if (offset == A_CMSTR) {
         start_stop(cmt, 0, FIELD_EX16(val, CMSTR, STR0), now);
         start_stop(cmt, 1, FIELD_EX16(val, CMSTR, STR1), now);
@@ -276,10 +295,33 @@ static void timer_event1(void *opaque)
 static void rcmt_reset(DeviceState *dev)
 {
     RCMTState *cmt = RCMT(dev);
+
+    timer_del(&cmt->timer[0]);
+    timer_del(&cmt->timer[1]);
     cmt->cmstr = 0;
     cmt->cmcr[0] = cmt->cmcr[1] = 0;
     cmt->cmcnt[0] = cmt->cmcnt[1] = 0;
     cmt->cmcor[0] = cmt->cmcor[1] = 0xffff;
+}
+
+/* PCLK changes: the counters go on from their values at the new rate. */
+static void cmt_pck_update(void *opaque, ClockEvent event)
+{
+    RCMTState *cmt = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int ch;
+
+    if (event == ClockPreUpdate) {
+        for (ch = 0; ch < CMT_CH; ch++) {
+            cmt_sync(cmt, ch, now);
+        }
+        return;
+    }
+    cmt->input_freq = clock_get_hz(cmt->pck);
+    for (ch = 0; ch < CMT_CH; ch++) {
+        cmt->tick[ch] = now;
+        update_events(cmt, ch, now);
+    }
 }
 
 static void rcmt_init(Object *obj)
@@ -295,15 +337,29 @@ static void rcmt_init(Object *obj)
     for (i = 0; i < ARRAY_SIZE(cmt->cmi); i++) {
         sysbus_init_irq(d, &cmt->cmi[i]);
     }
+    cmt->pck = qdev_init_clock_in(DEVICE(obj), "pck", cmt_pck_update, cmt,
+                                  ClockPreUpdate | ClockUpdate);
     timer_init_ns(&cmt->timer[0], QEMU_CLOCK_VIRTUAL, timer_event0, cmt);
     timer_init_ns(&cmt->timer[1], QEMU_CLOCK_VIRTUAL, timer_event1, cmt);
 }
 
+static int cmt_post_load(void *opaque, int version_id)
+{
+    RCMTState *cmt = opaque;
+
+    if (clock_has_source(cmt->pck)) {
+        cmt->input_freq = clock_get_hz(cmt->pck);
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_rcmt = {
     .name = "rx-cmt",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .post_load = cmt_post_load,
     .fields = (const VMStateField[]) {
+        VMSTATE_CLOCK(pck, RCMTState),
         VMSTATE_UINT16(cmstr, RCMTState),
         VMSTATE_UINT16_ARRAY(cmcr, RCMTState, CMT_CH),
         VMSTATE_UINT16_ARRAY(cmcnt, RCMTState, CMT_CH),

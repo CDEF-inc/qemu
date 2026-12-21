@@ -10,6 +10,7 @@
 #define HW_TIMER_RENESAS_CMT_H
 
 #include "qemu/timer.h"
+#include "hw/core/clock.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
 
@@ -28,6 +29,11 @@ struct RCMTState {
     SysBusDevice parent_obj;
     /*< public >*/
 
+    /*
+     * PCLK: the "pck" clock input if it is connected (0 Hz while the module
+     * is stopped), or the fixed "input-freq" property
+     */
+    Clock *pck;
     uint64_t input_freq;
     MemoryRegion memory;
 
