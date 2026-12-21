@@ -57,6 +57,9 @@
 #define RX74M_CMTW_BASE     0x87826100
 #define RX74M_CMTW_STRIDE   0x40
 
+#define RX74M_GPTW_BASE     0x8742bf00
+#define RX74M_PORT_BASE     0x87c00000
+
 #define RX74M_CMI0_IRQ      28
 #define RX74M_CMWI0_IRQ     30
 
@@ -83,6 +86,48 @@ static const uint8_t rx74m_level_irqs[] = {
     102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
     116, 117, 118, 119, 124,
 };
+
+/*
+ * The peripheral outputs that reach the pins: entries of the port's
+ * "func-map" (pin, PSEL), with the GPTW output (2 * channel + 0 for
+ * GTIOCnA, 1 for GTIOCnB) that drives them
+ */
+static const struct {
+    uint8_t port, bit, psel, gptw_out;
+} rx74m_gptw_pins[] = {
+    { 0x0f, 5, 3, 2 * 8 + 1 },  /* PF05: GTIOC8B (LED1 on the EK-RX74M) */
+};
+
+static bool rx74m_realize_port(RX74MState *s, Error **errp)
+{
+    DeviceState *port = DEVICE(&s->port);
+    QList *map = qlist_new();
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(rx74m_gptw_pins); i++) {
+        qlist_append_int(map, RX74_FUNC(RX74_PIN(rx74m_gptw_pins[i].port,
+                                                 rx74m_gptw_pins[i].bit),
+                                        rx74m_gptw_pins[i].psel));
+    }
+    qdev_prop_set_array(port, "func-map", map);
+    if (!sysbus_realize(SYS_BUS_DEVICE(port), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(port), 0, RX74M_PORT_BASE);
+
+    qdev_connect_clock_in(DEVICE(&s->gptw), "gtclk",
+                          qdev_get_clock_out(DEVICE(&s->sysc),
+                                             "gptw-gtclk"));
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->gptw), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->gptw), 0, RX74M_GPTW_BASE);
+    for (i = 0; i < ARRAY_SIZE(rx74m_gptw_pins); i++) {
+        qdev_connect_gpio_out(DEVICE(&s->gptw), rx74m_gptw_pins[i].gptw_out,
+                              qdev_get_gpio_in_named(port, "func", i));
+    }
+    return true;
+}
 
 static bool rx74m_realize_icu(RX74MState *s, Error **errp)
 {
@@ -197,6 +242,8 @@ static void rx74m_mcu_realize(DeviceState *dev, Error **errp)
         sysbus_mmio_map(SYS_BUS_DEVICE(cac), 0,
                         RX74M_CAC_BASE + i * RX74M_CAC_STRIDE);
     }
+
+    rx74m_realize_port(s, errp);
 }
 
 static void rx74m_mcu_init(Object *obj)
@@ -219,6 +266,8 @@ static void rx74m_mcu_init(Object *obj)
     for (i = 0; i < RX74M_NR_CAC; i++) {
         object_initialize_child(obj, "cac[*]", &s->cac[i], TYPE_RENESAS_CAC);
     }
+    object_initialize_child(obj, "gptw", &s->gptw, TYPE_RENESAS_GPTW);
+    object_initialize_child(obj, "port", &s->port, TYPE_RX74_PORT);
 }
 
 static void rx74m_mcu_class_init(ObjectClass *klass, const void *data)

@@ -33,6 +33,14 @@
 #define CMWCNT0     0x87826110
 #define CMWCOR0     0x87826114
 
+#define MSTPCRE     0x87803010
+#define PORTF       (0x87c00000 + 0x20 * 0xf)
+#define PF05PFS     (0x87c00800 + 0x40 * 0xf + 4 * 5)
+#define PF06PFS     (PF05PFS + 4)
+#define PWPR_S      0x87c00d14
+#define GTCLKCR     0x8742bf10
+#define GPTW8       0x8742c800
+
 #define CMI0        28
 #define CMWI0       30
 
@@ -193,6 +201,143 @@ static void test_cac(void)
     g_assert_cmpuint(readw(CAC0 + 0xa), ==, 10);
 }
 
+static void pfs_write(uint32_t addr, uint32_t val)
+{
+    writeb(PWPR_S, 0x00);
+    writeb(PWPR_S, 0x40);
+    writel(addr, val);
+    writeb(PWPR_S, 0x00);
+    writeb(PWPR_S, 0x80);
+}
+
+static void test_port(void)
+{
+    qtest_system_reset(global_qtest);
+    /* PWPR_S: B0WI after reset; PFSWE only after B0WI is cleared */
+    g_assert_cmphex(readb(PWPR_S), ==, 0x80);
+    writeb(PWPR_S, 0x40);
+    g_assert_cmphex(readb(PWPR_S), ==, 0x00);
+    writel(PF06PFS, 1 << 4);
+    g_assert_cmphex(readl(PF06PFS), ==, 0);
+
+    /* An input floats low; the pull-up makes it high. */
+    g_assert_cmphex(readw(PORTF + 4) & 1 << 6, ==, 0);
+    pfs_write(PF06PFS, 1 << 4);
+    g_assert_cmphex(readw(PORTF + 4) & 1 << 6, ==, 1 << 6);
+    g_assert_cmphex(readl(PF06PFS), ==, 1 << 4 | 1 << 1);
+
+    /* An output: PDR, PODR, POSR and PORR; PIDR follows */
+    writew(PORTF, 1 << 6);
+    writew(PORTF + 2, 0);
+    g_assert_cmphex(readw(PORTF + 4) & 1 << 6, ==, 0);
+    writew(PORTF + 8, 1 << 6);
+    g_assert_cmphex(readw(PORTF + 2), ==, 1 << 6);
+    g_assert_cmphex(readw(PORTF + 4) & 1 << 6, ==, 1 << 6);
+    g_assert_cmphex(readl(PF06PFS) & 7, ==, 7);
+    writew(PORTF + 0xa, 1 << 6);
+    g_assert_cmphex(readl(PORTF), ==, 1 << 6);
+}
+
+/* The level of PF05 (GTIOC8B) */
+static bool pf05(void)
+{
+    return readw(PORTF + 4) & 1 << 5;
+}
+
+static void test_gptw(void)
+{
+    qtest_system_reset(global_qtest);
+    /* GTCLKCR is set before the module stop is released. */
+    writel(GTCLKCR, 1);
+    writel(MSTPCRE, readl(MSTPCRE) & ~(1u << 31));
+    g_assert_cmphex(readl(GTCLKCR), ==, 1);
+    writel(GTCLKCR, 0);
+    g_assert_cmphex(readl(GTCLKCR), ==, 1);
+
+    /*
+     * PCLKD = MOCO 8 MHz / 2 (TPCS 1): 250 ns per count, period 100
+     * counts (25 us), high for GTCCRB = 30 counts (as rx74-hal's PWM)
+     */
+    g_assert_cmphex(readl(GPTW8 + 0x64), ==, UINT32_MAX);
+    writel(GPTW8 + 0x2c, 1 << 23);
+    writel(GPTW8 + 0x30, 1 | 2 << 24);
+    writel(GPTW8 + 0x34, 1 << 24 | 9 << 16);
+    writel(GPTW8 + 0x40, 1 << 18);
+    writel(GPTW8 + 0x64, 99);
+    writel(GPTW8 + 0x50, 0);
+    writel(GPTW8 + 0x58, 30);
+    writel(GPTW8 + 0x48, 0);
+    writel(GPTW8 + 0x2c, 1 << 23 | 1);
+    pfs_write(PF05PFS, 3 << 24 | 1 << 16);
+    g_assert_false(pf05());
+
+    /* Duty 0 % for the first cycle, then GTCCRE = 30 from the cycle end */
+    writel(GPTW8 + 0x30, 1);
+    clock_step(1000);
+    g_assert_false(pf05());
+    g_assert_cmpuint(readl(GPTW8 + 0x48), ==, 4);
+    clock_step(24000);
+    g_assert_true(pf05());
+    g_assert_cmpuint(readl(GPTW8 + 0x50), ==, 30);
+    clock_step(7000);
+    g_assert_true(pf05());
+    clock_step(500);
+    g_assert_false(pf05());
+    clock_step(17500 + 1000);
+    g_assert_true(pf05());
+
+    /* 100 %, then stopped: OBDFLT, low */
+    writel(GPTW8 + 0x30, 1 | 3 << 24);
+    clock_step(25000);
+    g_assert_true(pf05());
+    clock_step(20000);
+    g_assert_true(pf05());
+    writel(GPTW8 + 0x2c, 1 << 23);
+    g_assert_false(pf05());
+
+    /* GTWP */
+    writel(GPTW8, 0xa501);
+    writel(GPTW8 + 0x64, 9);
+    g_assert_cmpuint(readl(GPTW8 + 0x64), ==, 99);
+    writel(GPTW8, 0xa500);
+    writel(GPTW8 + 0x64, 9);
+    g_assert_cmpuint(readl(GPTW8 + 0x64), ==, 9);
+
+    /*
+     * GTCNT above GTPR counts on to the overflow: the compare match at
+     * 110 comes, no cycle end there. TPCS 0: 125 ns per count; GTIOB
+     * goes high at a compare match and keeps its level at a cycle end.
+     */
+    writel(GPTW8 + 0x30, 1);
+    writel(GPTW8 + 0x34, 1 << 24 | 2 << 16);
+    writel(GPTW8 + 0x40, 0);
+    writel(GPTW8 + 0x64, 50);
+    writel(GPTW8 + 0x50, 110);
+    writel(GPTW8 + 0x48, 100);
+    writel(GPTW8 + 0x2c, 1);
+    clock_step(1000);
+    g_assert_false(pf05());
+    g_assert_cmpuint(readl(GPTW8 + 0x48), ==, 108);
+    clock_step(500);
+    g_assert_true(pf05());
+    g_assert_cmpuint(readl(GPTW8 + 0x48), ==, 112);
+
+    /* A new TPCS while running moves the next compare match. */
+    writel(GPTW8 + 0x2c, 0);
+    writel(GPTW8 + 0x34, 1 << 24 | 2 << 16);
+    writel(GPTW8 + 0x64, 1000);
+    writel(GPTW8 + 0x50, 100);
+    writel(GPTW8 + 0x48, 0);
+    writel(GPTW8 + 0x2c, 10 << 23 | 1);
+    g_assert_false(pf05());
+    writel(GPTW8 + 0x2c, 1);
+    clock_step(12000);
+    g_assert_false(pf05());
+    clock_step(1000);
+    g_assert_true(pf05());
+    writel(GPTW8 + 0x2c, 0);
+}
+
 static void test_swint(void)
 {
     qtest_system_reset(global_qtest);
@@ -226,6 +371,8 @@ int main(int argc, char **argv)
     qtest_add_func("/rx74m/cmt/irq", test_cmt_irq);
     qtest_add_func("/rx74m/cmtw", test_cmtw);
     qtest_add_func("/rx74m/cac", test_cac);
+    qtest_add_func("/rx74m/port", test_port);
+    qtest_add_func("/rx74m/gptw", test_gptw);
     qtest_add_func("/rx74m/icu/swint", test_swint);
     qtest_add_func("/rx74m/icu/reset", test_icu_reset);
 

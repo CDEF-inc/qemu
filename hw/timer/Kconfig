@@ -57,6 +57,9 @@ config RENESAS_CMT
 config RENESAS_CMTW
     bool
 
+config RENESAS_GPTW
+    bool
+
 config SSE_COUNTER
     bool
 
