@@ -112,12 +112,14 @@ static const struct {
     const char *name;
     uint8_t reg;        /* index in mstpcr[] */
     uint8_t bit;
+    bool pclkd;         /* PCLKD, else PCLKB */
 } rx74_mclk[RX74_NR_MCLK] = {
     [RX74_MCLK_CMT0]  = { "cmt0-pck",  5, 15 },
     [RX74_MCLK_CMT1]  = { "cmt1-pck",  5, 14 },
     [RX74_MCLK_CMTW0] = { "cmtw0-pck", 5, 13 },
     [RX74_MCLK_CMTW1] = { "cmtw1-pck", 5, 12 },
     [RX74_MCLK_CAC]   = { "cac-pck",   2, 0 },
+    [RX74_MCLK_GPTW]  = { "gptw-gtclk", 4, 31, true },
 };
 
 static const RX74SyscReg *rx74_sysc_reg(hwaddr offset)
@@ -189,7 +191,7 @@ static void rx74_sysc_update_clocks(RX74SyscState *s)
                     0 : s->main_hz;
     uint32_t moco = sysc_get(s, A_MOCOCR) & R_MOCOCR_MCSTP_MASK ? 0 : MOCO_HZ;
     uint32_t pll1p = pll1p_hz(s);
-    uint32_t sys, pclkb;
+    uint32_t sys, pclkb, pclkd;
 
     switch (sysc_get(s, A_SCKSCR)) {
     case 1:
@@ -215,11 +217,13 @@ static void rx74_sysc_update_clocks(RX74SyscState *s)
     clock_update_hz(s->iclk, divided(sys, FIELD_EX32(div, SCKDIVCR, ICK)));
     clock_update_hz(s->pclka, divided(sys, FIELD_EX32(div, SCKDIVCR, PCKA)));
     clock_update_hz(s->pclkb, pclkb);
-    clock_update_hz(s->pclkd, divided(sys, FIELD_EX32(div, SCKDIVCR, PCKD)));
+    pclkd = divided(sys, FIELD_EX32(div, SCKDIVCR, PCKD));
+    clock_update_hz(s->pclkd, pclkd);
     for (int i = 0; i < RX74_NR_MCLK; i++) {
         bool stop = s->mstpcr[rx74_mclk[i].reg] & (1u << rx74_mclk[i].bit);
 
-        clock_update_hz(s->mclk[i], stop ? 0 : pclkb);
+        clock_update_hz(s->mclk[i], stop ? 0 :
+                        rx74_mclk[i].pclkd ? pclkd : pclkb);
     }
 }
 

@@ -101,6 +101,9 @@ memory and registers at their secure addresses:
 -  Compare match timers CMT0 to CMT3 (interrupts of CMT0 and CMT1) and CMTW0,
    CMTW1 (the compare match with CMWCOR)
 -  Clock frequency accuracy measurement circuit (CAC0 to CAC2)
+-  I/O ports with the pin function selection (PmnPFS, PWPR_S)
+-  General PWM timer GPTW0 to GPTW15: the sawtooth-wave PWM mode counting
+   up, with the output on PF05 (GTIOC8B, the board's LED1)
 
 Oscillators, PLL1 and voltage scaling are ready at once. Memory protection
 between the worlds, the non-secure addresses, the selectable and group

@@ -7,11 +7,13 @@
 #ifndef HW_RX_RX74M_H
 #define HW_RX_RX74M_H
 
+#include "hw/gpio/rx74_port.h"
 #include "hw/intc/rx_icu.h"
 #include "hw/misc/renesas_cac.h"
 #include "hw/misc/rx74_sysc.h"
 #include "hw/timer/renesas_cmt.h"
 #include "hw/timer/renesas_cmtw.h"
+#include "hw/timer/renesas_gptw.h"
 #include "qom/object.h"
 #include "target/rx/cpu.h"
 
@@ -31,6 +33,8 @@ struct RX74MState {
     RCMTState cmt[RX74M_NR_CMT];
     RenesasCMTWState cmtw[RX74M_NR_CMTW];
     RenesasCACState cac[RX74M_NR_CAC];
+    RenesasGPTWState gptw;
+    RX74PortState port;
 
     MemoryRegion lram;
     MemoryRegion lram_bus;
