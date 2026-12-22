@@ -3,7 +3,12 @@
 RX System emulator
 --------------------
 
-Use the executable ``qemu-system-rx`` to simulate RX target (GDB simulator).
+Use the executable ``qemu-system-rx`` to simulate RX target. It has the GDB
+simulator boards with an RX62N and the EK-RX74M_ evaluation board.
+
+The GDB simulator (``gdbsim-r5f562n7``, ``gdbsim-r5f562n8``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 This target emulated following devices.
 
 -  R5F562N8 MCU
@@ -78,3 +83,46 @@ Start emulation of rx-virt::
   qemu-system-rx -M gdbsim-r5f562n8 \
       -kernel <kernel_image_file> -dtb <device_tree_blob> \
       -append "earlycon"
+
+.. _EK-RX74M:
+
+EK-RX74M (``ek-rx74m``)
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The RX74M (R5K574MC, RXv3e) in the root world, as a reset leaves it, with the
+memory and registers at their secure addresses:
+
+-  Code MRAM 1 MB, RAM 1.5 MB, local RAM 256 KB
+-  Interrupt controller (ICU): the vectors up to 255 by priority, the fast
+   interrupt and the software interrupts SWINT and SWINT2
+-  Clock generation circuit: main clock (24 MHz), MOCO, PLL1 output P and the
+   dividers of the system clocks, with the write protection (PRCR_S)
+-  Module stop (MSTPCRx): a stopped peripheral does not answer
+-  Compare match timers CMT0 to CMT3 (interrupts of CMT0 and CMT1) and CMTW0,
+   CMTW1 (the compare match with CMWCOR)
+-  Clock frequency accuracy measurement circuit (CAC0 to CAC2)
+-  I/O ports with the pin function selection (PmnPFS, PWPR_S)
+-  General PWM timer GPTW0 to GPTW15: the sawtooth-wave PWM mode counting
+   up, with the output on PF05 (GTIOC8B, the board's LED1)
+-  16-bit A/D converter (ADC16H) unit 0 in the SAR mode, started by
+   software: AN000 to AN035 from the properties ``an0-uv`` to ``an35-uv``
+   of ``/machine/mcu/adc`` (microvolts of VREFH0 = 3.3 V), the
+   self-diagnosis, the internal reference voltage, the temperature sensor
+   and the D/A converter outputs
+-  12-bit D/A converter (DAC12) channels 0 and 1, to the A/D converter
+-  Temperature sensor (TEMPS) at the ``temperature`` property of
+   ``/machine/mcu/temps`` (m°C, 25 °C by default), with an EK-RX74M's
+   calibration data (TSCDR 1382, TSCDR2 830)
+
+Oscillators, PLL1 and voltage scaling are ready at once. Memory protection
+between the worlds, the non-secure addresses, the selectable and group
+interrupts and all other peripherals are not modelled: their registers read
+as 0, and ``-d unimp`` shows the accesses. RX74N programs run too, as far as
+they use the devices above.
+
+``-kernel`` loads an ELF file and starts it from its reset vector, or from
+its entry point if it has none (a program in RAM). ``-bios`` loads a raw
+image of the code MRAM. The guest's time only has a fixed relation to its
+instructions with ``-icount``; ``shift=1`` is 500 MIPS::
+
+  qemu-system-rx -M ek-rx74m -display none -icount shift=1 -kernel prog.elf

@@ -37,7 +37,8 @@ struct IRQSource {
 };
 
 enum {
-    /* Software interrupt request */
+    /* Software interrupt requests (the second one not on all MCUs) */
+    SWI2 = 26,
     SWI = 27,
     NR_IRQS = 256
 };
@@ -57,14 +58,18 @@ struct RXICUState {
     uint8_t ir[NR_IRQS];
     uint8_t dtcer[NR_IRQS];
     uint8_t ier[NR_IRQS / 8];
-    uint8_t ipr[142];
+    uint8_t ipr[NR_IRQS];
     uint8_t dmasr[4];
     uint16_t fir;
     uint8_t nmisr;
     uint8_t nmier;
     uint8_t nmiclr;
     uint8_t nmicr;
+    /* The request at the CPU: vector (-1: none), priority << 8 | vector */
     int16_t req_irq;
+    uint16_t req_level;
+    bool req_fast;
+    bool has_swint2;
     qemu_irq _irq;
     qemu_irq _fir;
     qemu_irq _swi;
