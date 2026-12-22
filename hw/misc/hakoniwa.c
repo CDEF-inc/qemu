@@ -330,7 +330,8 @@ static bool hako_parse_entry(const char *what, const char *entry,
         return false;
     }
     num = g_strndup(entry, eq - entry);
-    if (qemu_strtoui(num, NULL, 0, &off) < 0 || off % 4 || off + 4 > size) {
+    if (qemu_strtoui(num, NULL, 0, &off) < 0 || off % 4 || size < 4 ||
+        off > size - 4) {
         error_setg(errp, "%s entry '%s': the offset must be a word in the "
                    "%u-byte PDU", what, entry, size);
         return false;
