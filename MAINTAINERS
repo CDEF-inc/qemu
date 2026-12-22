@@ -1843,6 +1843,29 @@ F: docs/system/target-rx.rst
 F: hw/rx/rx-gdbsim.c
 F: tests/functional/rx/test_gdbsim.py
 
+ek-rx74m
+S: Orphan
+F: docs/system/target-rx.rst
+F: hw/misc/renesas_cac.c
+F: hw/misc/renesas_dac12.c
+F: hw/adc/renesas_adc16h.c
+F: hw/gpio/rx74_port.c
+F: hw/misc/rx74_sysc.c
+F: hw/misc/rx74_temps.c
+F: hw/rx/rx74m.c
+F: hw/timer/renesas_cmtw.c
+F: hw/timer/renesas_gptw.c
+F: include/hw/adc/renesas_adc16h.h
+F: include/hw/gpio/rx74_port.h
+F: include/hw/misc/renesas_cac.h
+F: include/hw/misc/renesas_dac12.h
+F: include/hw/misc/rx74_sysc.h
+F: include/hw/misc/rx74_temps.h
+F: include/hw/rx/rx74m.h
+F: include/hw/timer/renesas_cmtw.h
+F: include/hw/timer/renesas_gptw.h
+F: tests/qtest/rx74m-test.c
+
 SH4 Machines
 ------------
 R2D
