@@ -189,6 +189,12 @@ config UNIMP
 config RENESAS_CAC
     bool
 
+config RENESAS_DAC12
+    bool
+
+config RX74_TEMPS
+    bool
+
 config RX74_SYSC
     bool
 

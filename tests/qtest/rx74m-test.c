@@ -6,6 +6,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest-single.h"
+#include "qobject/qdict.h"
 
 #define ICU_IR(n)   (0x87006000 + (n))
 #define ICU_IER(n)  (0x87006200 + (n) / 8)
@@ -40,6 +41,17 @@
 #define PWPR_S      0x87c00d14
 #define GTCLKCR     0x8742bf10
 #define GPTW8       0x8742c800
+
+#define MSTPCRD     0x8780300c
+#define ADCCKCR     0x8701905b
+#define ADC         0x87438000
+#define ADDR0       (ADC + 0x2000)
+#define ADEXDR0     (ADC + 0x2180)
+#define DAC0        0x87833000
+#define TSCR        0x87835000
+#define TSCDR       0x86c12da0
+/* ADDOPCRCn: 12 bits unsigned */
+#define FMT12U      (1 << 20 | 2 << 16)
 
 #define CMI0        28
 #define CMWI0       30
@@ -338,6 +350,134 @@ static void test_gptw(void)
     writel(GPTW8 + 0x2c, 0);
 }
 
+static void qom_set_int(const char *path, const char *prop, int64_t val)
+{
+    QDict *r = qmp("{'execute': 'qom-set', 'arguments': {'path': %s, "
+                   "'property': %s, 'value': %" PRId64 "}}", path, prop, val);
+
+    g_assert(qdict_haskey(r, "return"));
+    qobject_unref(r);
+}
+
+/* Converts virtual channel 0 in scan group 0; the data register `dr` */
+static uint32_t adc_convert(uint32_t chcr, uint32_t fmt, uint32_t dr)
+{
+    writel(ADC + 0x600, 1 | chcr);
+    writel(ADC + 0x60c, fmt);
+    writel(ADC + 0xc20, 1);
+    /* 14 states of ADCLK = MOCO 8 MHz: 1.75 us */
+    clock_step(1700);
+    g_assert_cmphex(readl(ADC + 0xd50), ==, 0);
+    g_assert_cmphex(readl(ADC + 0xc80), ==, 1);
+    clock_step(100);
+    g_assert_cmphex(readl(ADC + 0xd50), ==, 1);
+    writel(ADC + 0xd54, 1);
+    g_assert_cmphex(readl(ADC + 0xd50), ==, 0);
+    return readl(dr);
+}
+
+static void test_adc(void)
+{
+    qtest_system_reset(global_qtest);
+    /* ADCLK = ADCCLK = MOCO (ADCCKCR after reset) */
+    writel(MSTPCRD, readl(MSTPCRD) & ~(7u << 20));
+    g_assert_cmphex(readl(ADC + 4), ==, 0);
+    writel(ADC, 1);
+    g_assert_cmphex(readl(ADC + 4), ==, 1);
+    writel(ADC + 0x48, 1);
+    writel(ADC + 0x240, 8);
+    writel(ADC + 0x260, 6);
+
+    /* The calibration */
+    writel(ADC + 0xc00, 3);
+    g_assert_cmphex(readl(ADC + 0xc80), ==, 1 << 16);
+    clock_step(100 * 1000);
+    g_assert_cmphex(readl(ADC + 0xc80), ==, 0);
+    g_assert_cmphex(readl(ADC + 0xc98), ==, 1);
+    g_assert_cmphex(readl(ADC + 0xc88), ==, 0);
+
+    /* AN003 at 1.65 V of 3.3 V: 12 bits unsigned, 16 bits signed */
+    qom_set_int("/machine/mcu/adc", "an3-uv", 1650000);
+    g_assert_cmphex(adc_convert(3 << 8, FMT12U, ADDR0 + 12), ==, 0x800);
+    g_assert_cmphex(adc_convert(3 << 8, 0, ADDR0 + 12), ==, 0x4000);
+    qom_set_int("/machine/mcu/adc", "an3-uv", 3300000);
+    g_assert_cmphex(adc_convert(3 << 8, FMT12U, ADDR0 + 12), ==, 0xfff);
+
+    /* Self-diagnosis, differential: 0, -VREFH0, +VREFH0 */
+    writel(ADC + 0x200, 4);
+    g_assert_cmphex(adc_convert(0x60 << 8 | 1 << 15, 0, ADEXDR0), ==, 0);
+    writel(ADC + 0x200, 5);
+    g_assert_cmphex(adc_convert(0x60 << 8 | 1 << 15, 0, ADEXDR0), ==, 0x8000);
+    writel(ADC + 0x200, 6);
+    g_assert_cmphex(adc_convert(0x60 << 8 | 1 << 15, 0, ADEXDR0), ==, 0x7fff);
+    writel(ADC + 0x200, 0);
+
+    /* The internal reference: 0.8 V */
+    writel(ADC + 0x320, 1);
+    g_assert_cmpuint(adc_convert(0x65 << 8, FMT12U, ADEXDR0 + 20), ==, 992);
+    writel(ADC + 0x320, 0);
+
+    /*
+     * The temperature sensor, on the line through TSCDR (125 °C) and
+     * TSCDR2 (-40 °C): 1047 at 25 °C, 1382 at 125 °C; 0 while off
+     */
+    g_assert_cmpuint(readl(TSCDR), ==, 1382);
+    g_assert_cmpuint(readl(TSCDR + 4), ==, 830);
+    g_assert_cmpuint(adc_convert(0x64 << 8, FMT12U, ADEXDR0 + 16), ==, 0);
+    writeb(TSCR, 0x80);
+    writeb(TSCR, 0x90);
+    g_assert_cmpuint(adc_convert(0x64 << 8, FMT12U, ADEXDR0 + 16), ==, 1047);
+    qom_set_int("/machine/mcu/temps", "temperature", 125000);
+    g_assert_cmpuint(adc_convert(0x64 << 8, FMT12U, ADEXDR0 + 16), ==, 1381);
+    writeb(TSCR, 0);
+
+    /* D/A converter 0 through its internal output */
+    writel(DAC0 + 4, 1u << 31);
+    writew(DAC0, 0xc00);
+    g_assert_cmphex(adc_convert(0x68 << 8, FMT12U, ADEXDR0 + 32), ==, 0);
+    writel(DAC0 + 4, 1u << 31 | 1);
+    g_assert_cmphex(adc_convert(0x68 << 8, FMT12U, ADEXDR0 + 32), ==, 0xc00);
+    /* DAOUTDIS stays while the channel converts. */
+    writel(DAC0 + 4, 1);
+    g_assert_cmphex(readl(DAC0 + 4), ==, 1u << 31 | 1);
+
+    /* Two channels: each takes its input when its own conversion ends. */
+    qom_set_int("/machine/mcu/adc", "an3-uv", 1650000);
+    qom_set_int("/machine/mcu/adc", "an4-uv", 1650000);
+    writel(ADC + 0x600, 1 | 3 << 8);
+    writel(ADC + 0x60c, FMT12U);
+    writel(ADC + 0x610, 1 | 4 << 8);
+    writel(ADC + 0x61c, FMT12U);
+    writel(ADC + 0xc20, 1);
+    clock_step(1800);
+    g_assert_cmphex(readl(ADDR0 + 12), ==, 0x800);
+    g_assert_cmphex(readl(ADC + 0xc80), ==, 1);
+    qom_set_int("/machine/mcu/adc", "an3-uv", 3300000);
+    qom_set_int("/machine/mcu/adc", "an4-uv", 3300000);
+    clock_step(1800);
+    g_assert_cmphex(readl(ADC + 0xc80), ==, 0);
+    g_assert_cmphex(readl(ADC + 0xd50), ==, 1);
+    writel(ADC + 0xd54, 1);
+    g_assert_cmphex(readl(ADDR0 + 12), ==, 0x800);
+    g_assert_cmphex(readl(ADDR0 + 16), ==, 0xfff);
+    writel(ADC + 0x610, 0);
+
+    /* ADCCKCR.CKSREQ stops ADCLK until it is cleared. */
+    writew(PRCR_S, 0xa501);
+    writeb(ADCCKCR, 0x41);
+    g_assert_cmphex(readb(ADCCKCR), ==, 0xc1);
+    g_assert_cmphex(readl(ADC + 4), ==, 0);
+    writeb(ADCCKCR, 0x01);
+    writew(PRCR_S, 0xa500);
+    writel(ADC, 1);
+    g_assert_cmphex(readl(ADC + 4), ==, 1);
+
+    /* A scan group that is not enabled does not start. */
+    writel(ADC + 0x48, 0);
+    writel(ADC + 0xc20, 1);
+    g_assert_cmphex(readl(ADC + 0xc80), ==, 0);
+}
+
 static void test_swint(void)
 {
     qtest_system_reset(global_qtest);
@@ -373,6 +513,7 @@ int main(int argc, char **argv)
     qtest_add_func("/rx74m/cac", test_cac);
     qtest_add_func("/rx74m/port", test_port);
     qtest_add_func("/rx74m/gptw", test_gptw);
+    qtest_add_func("/rx74m/adc", test_adc);
     qtest_add_func("/rx74m/icu/swint", test_swint);
     qtest_add_func("/rx74m/icu/reset", test_icu_reset);
 

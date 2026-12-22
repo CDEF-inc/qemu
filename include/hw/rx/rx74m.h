@@ -7,6 +7,7 @@
 #ifndef HW_RX_RX74M_H
 #define HW_RX_RX74M_H
 
+#include "hw/adc/renesas_adc16h.h"
 #include "hw/gpio/rx74_port.h"
 #include "hw/intc/rx_icu.h"
 #include "hw/misc/renesas_cac.h"
@@ -35,6 +36,9 @@ struct RX74MState {
     RenesasCACState cac[RX74M_NR_CAC];
     RenesasGPTWState gptw;
     RX74PortState port;
+    RenesasADC16HState adc;
+    RenesasDAC12State dac;
+    RX74TempsState temps;
 
     MemoryRegion lram;
     MemoryRegion lram_bus;

@@ -15,6 +15,9 @@ config RX74M
     select RENESAS_CAC
     select RENESAS_GPTW
     select RX74_PORT
+    select RENESAS_ADC16H
+    select RENESAS_DAC12
+    select RX74_TEMPS
     select RX74_SYSC
     select UNIMP
 
