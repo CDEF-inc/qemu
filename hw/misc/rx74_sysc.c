@@ -204,6 +204,10 @@ static uint32_t adcclk_hz(RX74SyscState *s, uint32_t moco, uint32_t mosc,
     uint32_t code = sysc_get(s, 0x05a);
     uint32_t hz;
 
+    if (sysc_get(s, 0x05b) & CKSREQ) {
+        /* Stopped for a switch of the source or the divider */
+        return 0;
+    }
     switch (sel) {
     case 1:
         hz = moco;

@@ -43,6 +43,7 @@
 #define GPTW8       0x8742c800
 
 #define MSTPCRD     0x8780300c
+#define ADCCKCR     0x8701905b
 #define ADC         0x87438000
 #define ADDR0       (ADC + 0x2000)
 #define ADEXDR0     (ADC + 0x2180)
@@ -439,6 +440,37 @@ static void test_adc(void)
     /* DAOUTDIS stays while the channel converts. */
     writel(DAC0 + 4, 1);
     g_assert_cmphex(readl(DAC0 + 4), ==, 1u << 31 | 1);
+
+    /* Two channels: each takes its input when its own conversion ends. */
+    qom_set_int("/machine/mcu/adc", "an3-uv", 1650000);
+    qom_set_int("/machine/mcu/adc", "an4-uv", 1650000);
+    writel(ADC + 0x600, 1 | 3 << 8);
+    writel(ADC + 0x60c, FMT12U);
+    writel(ADC + 0x610, 1 | 4 << 8);
+    writel(ADC + 0x61c, FMT12U);
+    writel(ADC + 0xc20, 1);
+    clock_step(1800);
+    g_assert_cmphex(readl(ADDR0 + 12), ==, 0x800);
+    g_assert_cmphex(readl(ADC + 0xc80), ==, 1);
+    qom_set_int("/machine/mcu/adc", "an3-uv", 3300000);
+    qom_set_int("/machine/mcu/adc", "an4-uv", 3300000);
+    clock_step(1800);
+    g_assert_cmphex(readl(ADC + 0xc80), ==, 0);
+    g_assert_cmphex(readl(ADC + 0xd50), ==, 1);
+    writel(ADC + 0xd54, 1);
+    g_assert_cmphex(readl(ADDR0 + 12), ==, 0x800);
+    g_assert_cmphex(readl(ADDR0 + 16), ==, 0xfff);
+    writel(ADC + 0x610, 0);
+
+    /* ADCCKCR.CKSREQ stops ADCLK until it is cleared. */
+    writew(PRCR_S, 0xa501);
+    writeb(ADCCKCR, 0x41);
+    g_assert_cmphex(readb(ADCCKCR), ==, 0xc1);
+    g_assert_cmphex(readl(ADC + 4), ==, 0);
+    writeb(ADCCKCR, 0x01);
+    writew(PRCR_S, 0xa500);
+    writel(ADC, 1);
+    g_assert_cmphex(readl(ADC + 4), ==, 1);
 
     /* A scan group that is not enabled does not start. */
     writel(ADC + 0x48, 0);

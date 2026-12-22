@@ -75,7 +75,7 @@ REG32(ADEXDR0, 0x2180)
 #define NR_GROUPS       12
 #define NR_VCH          50
 /* Virtual channels per scan group in the SAR mode */
-#define MAX_GROUP_VCH   8
+#define MAX_GROUP_VCH   ADC16H_MAX_SCAN
 #define REG(s, a)       ((s)->regs[(a) / 4])
 #define ADCHCR(s, m)    REG(s, A_ADCHCR0 + 0x10 * (m))
 #define ADDOPCRC(s, m)  REG(s, A_ADDOPCRC0 + 0x10 * (m))
@@ -215,11 +215,23 @@ static int adc_group_channels(RenesasADC16HState *s, int g,
     return n;
 }
 
+/* Schedules the end of the conversion of the scan's current channel */
+static void adc_schedule_channel(RenesasADC16HState *s)
+{
+    int m = s->scan_vch[s->scan_pos];
+    uint64_t states = adc_sampling_states(s, FIELD_EX32(ADCHCR(s, m),
+                                                        ADCHCR, SSTSEL)) +
+                      (REG(s, A_ADCNVSTR) & 0xff);
+
+    timer_mod(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              muldiv64(states, NANOSECONDS_PER_SECOND,
+                       clock_get_hz(s->adclk)));
+}
+
 static void adc_start_scan(RenesasADC16HState *s, int g)
 {
     int vch[MAX_GROUP_VCH];
-    int n = adc_group_channels(s, g, vch);
-    uint64_t states = 0;
+    int n;
 
     if (!(REG(s, A_ADSGER) & (1u << g))) {
         qemu_log_mask(LOG_GUEST_ERROR, "renesas_adc16h: ADSTR%d with scan "
@@ -232,16 +244,22 @@ static void adc_start_scan(RenesasADC16HState *s, int g)
                                           "ADCLK is stopped");
         return;
     }
-    for (int i = 0; i < n; i++) {
-        states += adc_sampling_states(s, FIELD_EX32(ADCHCR(s, vch[i]),
-                                                    ADCHCR, SSTSEL)) +
-                  (REG(s, A_ADCNVSTR) & 0xff);
-    }
+    n = adc_group_channels(s, g, vch);
     s->busy = g;
     s->adsr |= R_ADSR_ADACT0_MASK;
-    timer_mod(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              muldiv64(states, NANOSECONDS_PER_SECOND,
-                       clock_get_hz(s->adclk)));
+    if (!n) {
+        /* Nothing to convert: the scan ends at once. */
+        s->adsr &= ~R_ADSR_ADACT0_MASK;
+        s->adscanendsr |= 1u << g;
+        s->busy = BUSY_IDLE;
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        s->scan_vch[i] = vch[i];
+    }
+    s->scan_n = n;
+    s->scan_pos = 0;
+    adc_schedule_channel(s);
 }
 
 static void adc_start_calibration(RenesasADC16HState *s, uint32_t val)
@@ -266,17 +284,17 @@ static void adc_start_calibration(RenesasADC16HState *s, uint32_t val)
 static void adc_timer(void *opaque)
 {
     RenesasADC16HState *s = opaque;
-    int vch[MAX_GROUP_VCH];
     int g = s->busy;
 
     if (g == BUSY_CAL) {
         s->adsr &= ~R_ADSR_CALACT0_MASK;
         s->adcalendsr |= 1;
     } else if (g >= 0) {
-        int n = adc_group_channels(s, g, vch);
-
-        for (int i = 0; i < n; i++) {
-            adc_convert(s, g, vch[i]);
+        /* Each channel takes its input when its own conversion ends. */
+        adc_convert(s, g, s->scan_vch[s->scan_pos]);
+        if (++s->scan_pos < s->scan_n) {
+            adc_schedule_channel(s);
+            return;
         }
         s->adsr &= ~R_ADSR_ADACT0_MASK;
         s->adscanendsr |= 1u << g;
@@ -460,6 +478,9 @@ static const VMStateDescription vmstate_adc = {
         VMSTATE_UINT32(adcalendsr, RenesasADC16HState),
         VMSTATE_UINT32(adscanendsr, RenesasADC16HState),
         VMSTATE_INT32(busy, RenesasADC16HState),
+        VMSTATE_UINT8_ARRAY(scan_vch, RenesasADC16HState, ADC16H_MAX_SCAN),
+        VMSTATE_UINT8(scan_n, RenesasADC16HState),
+        VMSTATE_UINT8(scan_pos, RenesasADC16HState),
         VMSTATE_UINT32_ARRAY(an_uv, RenesasADC16HState, ADC16H_NR_AN),
         VMSTATE_END_OF_LIST()
     }
