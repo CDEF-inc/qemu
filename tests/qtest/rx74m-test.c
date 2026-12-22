@@ -41,6 +41,9 @@
 #define PWPR_S      0x87c00d14
 #define GTCLKCR     0x8742bf10
 #define GPTW8       0x8742c800
+#define GPTW14      0x8742ce00
+#define PORT8       (0x87c00000 + 0x20 * 8)
+#define P807PFS     (0x87c00800 + 0x40 * 8 + 4 * 7)
 
 #define MSTPCRD     0x8780300c
 #define ADCCKCR     0x8701905b
@@ -348,6 +351,18 @@ static void test_gptw(void)
     clock_step(1000);
     g_assert_true(pf05());
     writel(GPTW8 + 0x2c, 0);
+
+    /* GTIOC14B on P807 (LED2): forced 100 %, then stopped */
+    writel(GPTW14 + 0x30, 1 | 3 << 24);
+    writel(GPTW14 + 0x34, 1 << 24 | 9 << 16);
+    writel(GPTW14 + 0x64, 99);
+    writel(GPTW14 + 0x2c, 1);
+    pfs_write(P807PFS, 3 << 24 | 1 << 16);
+    clock_step(1000);
+    g_assert_cmphex(readw(PORT8 + 4) & 1 << 7, ==, 1 << 7);
+    g_assert_false(pf05());
+    writel(GPTW14 + 0x2c, 0);
+    g_assert_cmphex(readw(PORT8 + 4) & 1 << 7, ==, 0);
 }
 
 static void qom_set_int(const char *path, const char *prop, int64_t val)
