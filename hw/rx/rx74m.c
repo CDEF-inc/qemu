@@ -269,6 +269,7 @@ static void rx74m_mcu_realize(DeviceState *dev, Error **errp)
         qdev_connect_clock_in(cac, "pck", qdev_get_clock_out(sysc, "cac-pck"));
         qdev_connect_clock_in(cac, "mosc", qdev_get_clock_out(sysc, "mosc"));
         qdev_connect_clock_in(cac, "moco", qdev_get_clock_out(sysc, "moco"));
+        /* CAC2's PLL clock is PLL2's output P: no PLL2 here. */
         if (i == 1) {
             qdev_connect_clock_in(cac, "pll",
                                   qdev_get_clock_out(sysc, "pll1p"));

@@ -5,9 +5,10 @@
  * section 10
  *
  * Counts a clock during a number of cycles of a reference clock. The main
- * clock, the MOCO, PLL output P / 16 (units 1 and 2) and PCLKB can be
- * either of them. The CACREF pin, the other clocks and the interrupts (which
- * go through an interrupt group) are not modelled.
+ * clock, the MOCO, PLL output P / 16 and PCLKB can be either of them. Unit 1
+ * measures PLL1's output P and unit 2 PLL2's; a unit has the PLL clock only
+ * if the board connects "pll". The CACREF pin, the other clocks and the
+ * interrupts (which go through an interrupt group) are not modelled.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
