@@ -100,6 +100,7 @@ static const struct {
     uint8_t port, bit, psel, gptw_out;
 } rx74m_gptw_pins[] = {
     { 0x0f, 5, 3, 2 * 8 + 1 },  /* PF05: GTIOC8B (LED1 on the EK-RX74M) */
+    { 0x08, 7, 3, 2 * 14 + 1 }, /* P807: GTIOC14B (LED2) */
 };
 
 static bool rx74m_realize_port(RX74MState *s, Error **errp)

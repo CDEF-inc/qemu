@@ -103,7 +103,8 @@ memory and registers at their secure addresses:
 -  Clock frequency accuracy measurement circuit (CAC0 to CAC2)
 -  I/O ports with the pin function selection (PmnPFS, PWPR_S)
 -  General PWM timer GPTW0 to GPTW15: the sawtooth-wave PWM mode counting
-   up, with the output on PF05 (GTIOC8B, the board's LED1)
+   up, with the outputs on PF05 (GTIOC8B, the board's LED1) and P807
+   (GTIOC14B, LED2)
 -  16-bit A/D converter (ADC16H) unit 0 in the SAR mode, started by
    software: AN000 to AN035 from the properties ``an0-uv`` to ``an35-uv``
    of ``/machine/mcu/adc`` (microvolts of VREFH0 = 3.3 V), the
